@@ -255,3 +255,33 @@ def test_analyze_pipeline_whitespace_overrides_cold_start_and_schemas(
     ):
         res_legacy = app.analyze_chart_pipeline(dummy_img, "AUTO-DETECT", "AUTO-DETECT", [])
     assert "Legacy Feature Schema Active" in res_legacy[6]
+
+
+def test_theme_backdrop_and_awaiting_figure():
+    """Theme must compare cleanly against Gradio built-ins, and visual helpers must render."""
+    from gradio import utils
+
+    from src.ui.theme import (
+        build_footer_html,
+        build_gradio_theme,
+        build_topbar_and_hero_html,
+        build_wave_backdrop_html,
+        create_awaiting_forecast_figure,
+    )
+
+    theme = build_gradio_theme()
+    theme_dict = theme.to_dict()
+    assert not any(theme_dict == b.to_dict() for b in utils.BUILT_IN_THEMES.values())
+
+    backdrop_html = build_wave_backdrop_html()
+    assert "sv-ribbon-svg" in backdrop_html
+    assert "sv-ribbon-pulse-l" in backdrop_html
+
+    header_html = build_topbar_and_hero_html()
+    assert "Stock Vision Predictor" in header_html
+    assert "LIVE TERMINAL" in header_html
+    assert "aDi" in build_footer_html()
+
+    awaiting_fig = create_awaiting_forecast_figure()
+    assert awaiting_fig.layout.paper_bgcolor == "#fbfdfb"
+    assert len(awaiting_fig.data) == 3

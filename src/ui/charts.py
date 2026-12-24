@@ -121,6 +121,23 @@ def format_risk_card(metrics: Dict[str, Any]) -> str:
     )
 
 
+def _empty_chart_figure(title: str) -> go.Figure:
+    """Returns a cohesive light sage-ivory empty Plotly figure."""
+    return go.Figure().update_layout(
+        template="plotly_white",
+        title=dict(
+            text=title,
+            font=dict(family="Newsreader, Georgia, serif", size=16, color="#34524a"),
+            x=0.5,
+            xanchor="center",
+        ),
+        plot_bgcolor="#fbfdfb",
+        paper_bgcolor="#fbfdfb",
+        xaxis=dict(visible=False),
+        yaxis=dict(visible=False),
+    )
+
+
 def create_plotly_forecast_chart(
     ticker: str,
     timeframe: str,
@@ -148,14 +165,14 @@ def create_plotly_forecast_chart(
     date_fmt = "%Y-%m-%d %H:%M" if timeframe in _INTRADAY_INTERVALS else "%Y-%m-%d"
 
     if "BUY" in signal_label:
-        fc_line_color = "#26a69a"
-        fan_fill_color = "rgba(44, 160, 44, 0.15)"
+        fc_line_color = "#0f8a65"
+        fan_fill_color = "rgba(43, 212, 150, 0.20)"
     elif "SELL" in signal_label:
-        fc_line_color = "#ef5350"
-        fan_fill_color = "rgba(214, 39, 40, 0.15)"
+        fc_line_color = "#c83e4d"
+        fan_fill_color = "rgba(200, 62, 77, 0.14)"
     else:
-        fc_line_color = "#ffb74d"
-        fan_fill_color = "rgba(200, 160, 0, 0.12)"
+        fc_line_color = "#a86c0e"
+        fan_fill_color = "rgba(196, 138, 28, 0.14)"
 
     ohlc_source = raw_df if raw_df is not None else processed_df
     has_ohlc = (
@@ -180,12 +197,7 @@ def create_plotly_forecast_chart(
 
     raw_forecast_dates = trajectory.get("forecast_dates")
     if not ohlc_dates or raw_forecast_dates is None or len(raw_forecast_dates) == 0:
-        return go.Figure().update_layout(
-            template="plotly_dark",
-            title=f"No chart data available for {ticker} ({timeframe.upper()})",
-            plot_bgcolor="rgba(13,15,20,1)",
-            paper_bgcolor="rgba(13,15,20,1)",
-        )
+        return _empty_chart_figure(f"No chart data available for {ticker} ({timeframe.upper()})")
 
     last_hist_date = ohlc_dates[-1]
 
@@ -228,8 +240,8 @@ def create_plotly_forecast_chart(
                 low=ohlc_slice["Low"].tolist(),
                 close=ohlc_slice["Close"].tolist(),
                 name="OHLC",
-                increasing=dict(line=dict(color="#26a69a", width=1), fillcolor="#26a69a"),
-                decreasing=dict(line=dict(color="#ef5350", width=1), fillcolor="#ef5350"),
+                increasing=dict(line=dict(color="#118763", width=1.1), fillcolor="#1ca378"),
+                decreasing=dict(line=dict(color="#b53342", width=1.1), fillcolor="#cf4856"),
                 showlegend=False,
             ),
             row=1,
@@ -243,7 +255,7 @@ def create_plotly_forecast_chart(
                 y=hist_prices[-len(ohlc_dates) :],
                 mode="lines",
                 name="Historical Price",
-                line=dict(color="#90a4ae", width=2),
+                line=dict(color="#34524a", width=2),
             ),
             row=1,
             col=1,
@@ -301,7 +313,7 @@ def create_plotly_forecast_chart(
                     y=ema20_series.tolist(),
                     mode="lines",
                     name="EMA 20",
-                    line=dict(color="#e91e63", width=1.3),
+                    line=dict(color="#1e6f78", width=1.5),
                 ),
                 row=1,
                 col=1,
@@ -314,7 +326,7 @@ def create_plotly_forecast_chart(
                     y=ema50_series.tolist(),
                     mode="lines",
                     name="EMA 50",
-                    line=dict(color="#cddc39", width=1.3),
+                    line=dict(color="#b07d2b", width=1.5),
                 ),
                 row=1,
                 col=1,
@@ -323,7 +335,7 @@ def create_plotly_forecast_chart(
     # ── Row 2: Volume Bars ───────────────────────────────────────────────
     if has_ohlc and ohlc_slice is not None and "Volume" in ohlc_slice.columns:
         vol_colors = [
-            "rgba(38,166,154,0.55)" if c >= o else "rgba(239,83,80,0.55)"
+            "rgba(28, 163, 120, 0.42)" if c >= o else "rgba(207, 72, 86, 0.40)"
             for o, c in zip(ohlc_slice["Open"], ohlc_slice["Close"])
         ]
         fig.add_trace(
@@ -353,17 +365,17 @@ def create_plotly_forecast_chart(
                 y=rsi_series.tolist(),
                 mode="lines",
                 name="RSI (14)",
-                line=dict(color="#7986cb", width=1.6),
+                line=dict(color="#5a56a6", width=1.65),
                 hovertemplate="RSI: %{y:.1f}<extra></extra>",
             ),
             row=3,
             col=1,
         )
-        fig.add_hrect(y0=70, y1=100, fillcolor="rgba(239,83,80,0.07)", line_width=0, row=3, col=1)
-        fig.add_hrect(y0=0, y1=30, fillcolor="rgba(38,166,154,0.07)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=70, y1=100, fillcolor="rgba(200, 62, 77, 0.06)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=0, y1=30, fillcolor="rgba(15, 138, 101, 0.06)", line_width=0, row=3, col=1)
         for level, ref_label, ref_color in [
-            (70, "OB 70", "rgba(239,83,80,0.55)"),
-            (30, "OS 30", "rgba(38,166,154,0.55)"),
+            (70, "OB 70", "rgba(200, 62, 77, 0.55)"),
+            (30, "OS 30", "rgba(15, 138, 101, 0.55)"),
         ]:
             fig.add_hline(
                 y=level,
@@ -387,9 +399,9 @@ def create_plotly_forecast_chart(
         sl_lbl = "Support" if direction == "NEUTRAL" else "SL"
 
         price_annotations = [
-            (current_price, "rgba(144,164,174,0.75)", f"● {_format_price(current_price)}  Current"),
-            (tp_price, "rgba(38,166,154,0.90)", f"▲ {_format_price(tp_price)}  {tp_lbl}"),
-            (sl_price, "rgba(239,83,80,0.90)", f"▼ {_format_price(sl_price)}  {sl_lbl}"),
+            (current_price, "rgba(52, 82, 74, 0.72)", f"● {_format_price(current_price)}  Current"),
+            (tp_price, "rgba(15, 138, 101, 0.92)", f"▲ {_format_price(tp_price)}  {tp_lbl}"),
+            (sl_price, "rgba(200, 62, 77, 0.92)", f"▼ {_format_price(sl_price)}  {sl_lbl}"),
         ]
         for price_level, ann_color, ann_text in price_annotations:
             fig.add_hline(
@@ -409,15 +421,17 @@ def create_plotly_forecast_chart(
         title=dict(
             text=(
                 f"<b>{ticker}  ·  {timeframe.upper()}</b>"
-                f"  <span style='color:{fc_line_color};font-size:13px;'>"
+                f"  <span style='color:{fc_line_color};font-size:12px;font-family:IBM Plex Mono,monospace;'>"
                 f"▶ {signal_label}</span>"
             ),
             x=0.015,
             xanchor="left",
-            font=dict(size=15, color="#e0e0e0"),
+            font=dict(family="Newsreader, Georgia, serif", size=18, color="#102a23"),
         ),
-        template="plotly_dark",
+        font=dict(family="IBM Plex Mono, monospace", color="#34524a"),
+        template="plotly_white",
         hovermode="x unified",
+        hoverlabel=dict(bgcolor="#fbfdfb", bordercolor="rgba(18,49,42,0.22)", font=dict(color="#102a23")),
         showlegend=True,
         legend=dict(
             orientation="h",
@@ -425,30 +439,30 @@ def create_plotly_forecast_chart(
             y=1.01,
             xanchor="right",
             x=1,
-            font=dict(size=10, color="#bdbdbd"),
-            bgcolor="rgba(0,0,0,0)",
+            font=dict(size=10, color="#34524a"),
+            bgcolor="rgba(251,253,251,0)",
         ),
-        margin=dict(l=20, r=135, t=65, b=20),
-        plot_bgcolor="rgba(13,15,20,1)",
-        paper_bgcolor="rgba(13,15,20,1)",
+        margin=dict(l=20, r=140, t=65, b=20),
+        plot_bgcolor="#fbfdfb",
+        paper_bgcolor="#fbfdfb",
         xaxis_rangeslider_visible=False,
-        height=620,
+        height=610,
     )
 
     fig.update_yaxes(
         title_text="Price",
-        title_font=dict(size=11, color="#78909c"),
-        tickfont=dict(size=10, color="#90a4ae"),
+        title_font=dict(size=10, color="#5a736b"),
+        tickfont=dict(size=10, color="#34524a"),
         showgrid=True,
-        gridcolor="rgba(255,255,255,0.05)",
+        gridcolor="rgba(18, 49, 42, 0.07)",
         zeroline=False,
         row=1,
         col=1,
     )
     fig.update_yaxes(
         title_text="Vol",
-        title_font=dict(size=10, color="#78909c"),
-        tickfont=dict(size=8, color="#90a4ae"),
+        title_font=dict(size=9, color="#5a736b"),
+        tickfont=dict(size=8, color="#5a736b"),
         showgrid=False,
         zeroline=False,
         row=2,
@@ -456,11 +470,11 @@ def create_plotly_forecast_chart(
     )
     fig.update_yaxes(
         title_text="RSI",
-        title_font=dict(size=10, color="#78909c"),
-        tickfont=dict(size=9, color="#90a4ae"),
+        title_font=dict(size=9, color="#5a736b"),
+        tickfont=dict(size=9, color="#34524a"),
         range=[0, 100],
         showgrid=True,
-        gridcolor="rgba(255,255,255,0.05)",
+        gridcolor="rgba(18, 49, 42, 0.07)",
         zeroline=False,
         dtick=20,
         row=3,
@@ -468,7 +482,7 @@ def create_plotly_forecast_chart(
     )
     fig.update_xaxes(
         showgrid=False,
-        tickfont=dict(size=9, color="#78909c"),
+        tickfont=dict(size=9, color="#5a736b"),
         zeroline=False,
         row=3,
         col=1,
@@ -485,12 +499,7 @@ def create_equity_curve_chart(
     and Underwater Drawdown (%) chart.
     """
     if curve_df is None or curve_df.empty:
-        return go.Figure().update_layout(
-            template="plotly_dark",
-            title="No out-of-sample equity curve available",
-            plot_bgcolor="rgba(13,15,20,1)",
-            paper_bgcolor="rgba(13,15,20,1)",
-        )
+        return _empty_chart_figure("No out-of-sample equity curve available")
 
     dates = [pd.Timestamp(ts) for ts in curve_df.index] if isinstance(curve_df.index, pd.DatetimeIndex) else list(range(len(curve_df)))
 
@@ -508,7 +517,7 @@ def create_equity_curve_chart(
             y=curve_df["Portfolio_Value"].tolist(),
             mode="lines",
             name="Strategy Equity",
-            line=dict(color="#26a69a", width=2.0),
+            line=dict(color="#0f8a65", width=2.2),
             hovertemplate="Strategy: $%{y:,.2f}<extra></extra>",
         ),
         row=1,
@@ -520,7 +529,7 @@ def create_equity_curve_chart(
             y=curve_df["Benchmark_Value"].tolist(),
             mode="lines",
             name="Buy & Hold",
-            line=dict(color="#90a4ae", width=1.6, dash="dash"),
+            line=dict(color="#6d847d", width=1.6, dash="dash"),
             hovertemplate="Benchmark: $%{y:,.2f}<extra></extra>",
         ),
         row=1,
@@ -539,8 +548,8 @@ def create_equity_curve_chart(
             mode="lines",
             name="Drawdown %",
             fill="tozeroy",
-            fillcolor="rgba(239,83,80,0.20)",
-            line=dict(color="#ef5350", width=1.3),
+            fillcolor="rgba(200, 62, 77, 0.14)",
+            line=dict(color="#c83e4d", width=1.35),
             hovertemplate="DD: %{y:.2f}%<extra></extra>",
         ),
         row=2,
@@ -552,17 +561,19 @@ def create_equity_curve_chart(
         title=dict(
             text=f"<b>{title_prefix}Out-of-Sample Equity Curve & Drawdown</b>",
             x=0.02,
-            font=dict(size=14, color="#e0e0e0"),
+            font=dict(family="Newsreader, Georgia, serif", size=16, color="#102a23"),
         ),
-        template="plotly_dark",
+        font=dict(family="IBM Plex Mono, monospace", color="#34524a"),
+        template="plotly_white",
         hovermode="x unified",
+        hoverlabel=dict(bgcolor="#fbfdfb", bordercolor="rgba(18,49,42,0.22)", font=dict(color="#102a23")),
         showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
         margin=dict(l=20, r=20, t=55, b=20),
-        plot_bgcolor="rgba(13,15,20,1)",
-        paper_bgcolor="rgba(13,15,20,1)",
+        plot_bgcolor="#fbfdfb",
+        paper_bgcolor="#fbfdfb",
         height=380,
     )
-    fig.update_yaxes(title_text="Equity ($)", showgrid=True, gridcolor="rgba(255,255,255,0.05)", row=1, col=1)
-    fig.update_yaxes(title_text="DD (%)", showgrid=True, gridcolor="rgba(255,255,255,0.05)", row=2, col=1)
+    fig.update_yaxes(title_text="Equity ($)", showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=1, col=1)
+    fig.update_yaxes(title_text="DD (%)", showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=2, col=1)
     return fig

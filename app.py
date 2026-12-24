@@ -52,6 +52,14 @@ from src.ui.charts import (
     create_plotly_forecast_chart,
     format_risk_card,
 )
+from src.ui.theme import (
+    CUSTOM_HEAD,
+    build_footer_html,
+    build_gradio_theme,
+    build_topbar_and_hero_html,
+    build_wave_backdrop_html,
+    create_awaiting_forecast_figure,
+)
 from src.vision.ocr_engine import ChartOCREngine
 
 logging.basicConfig(level=logging.INFO)
@@ -168,10 +176,18 @@ def _compute_oos_metrics(
 
 def _empty_equity_fig(title: str = "No equity curve available") -> go.Figure:
     return go.Figure().update_layout(
-        template="plotly_dark",
-        title=title,
-        plot_bgcolor="rgba(13,15,20,1)",
-        paper_bgcolor="rgba(13,15,20,1)",
+        template="plotly_white",
+        title=dict(
+            text=title,
+            font=dict(family="Newsreader, Georgia, serif", size=16, color="#34524a"),
+            x=0.5,
+            xanchor="center",
+        ),
+        plot_bgcolor="#fbfdfb",
+        paper_bgcolor="#fbfdfb",
+        xaxis=dict(visible=False),
+        yaxis=dict(visible=False),
+        height=320,
     )
 
 
@@ -456,24 +472,20 @@ def analyze_chart_pipeline(
 
 
 def build_gradio_ui() -> gr.Blocks:
-    """Constructs the 3-zone dark terminal dashboard."""
+    """Constructs the botanical editorial fintech dashboard."""
     sample_images = sorted([str(p) for p in SAMPLE_CHARTS_DIR.glob("*.png")])
 
     with gr.Blocks(title="Stock Vision Predictor") as demo:
-        with gr.Row(elem_id="app-header"):
-            gr.Markdown(
-                """
-                # 📈 Stock Vision Predictor — Multi-Modal AI Trading Assistant
-                *Upload a TradingView or candlestick chart screenshot. The app extracts Ticker &
-                Timeframe via OCR, syncs market data, predicts a **5-Class Trading Signal**,
-                projects a **14-period calibrated trajectory**, and checks ensemble consensus.*
-                """
-            )
+        # Animated topographic ribbon wave backdrop (fixed, behind all UI cards)
+        gr.HTML(build_wave_backdrop_html(), elem_id="sv-backdrop-wrap")
 
-        with gr.Row(equal_height=False):
-            # ZONE A — Left Controls
+        # Floating pill navigation bar & compact editorial hero
+        gr.HTML(build_topbar_and_hero_html(), elem_id="sv-header-wrap")
+
+        with gr.Row(equal_height=False, elem_id="sv-workspace"):
+            # ZONE A — Left Controls Rail
             with gr.Column(scale=3, elem_classes="panel-card"):
-                gr.Markdown("INPUT & CONTROLS", elem_classes="section-label")
+                gr.Markdown("01 · INPUT & CONTROLS", elem_classes="section-label")
 
                 image_input = gr.Image(
                     label="Upload TradingView Screenshot (Drag & Drop)",
@@ -483,7 +495,7 @@ def build_gradio_ui() -> gr.Blocks:
                 )
 
                 with gr.Accordion(
-                    "⚙️ Manual Overrides (Optional)",
+                    "Manual Overrides (Optional)",
                     open=False,
                     elem_classes="overrides-accordion",
                 ):
@@ -499,7 +511,7 @@ def build_gradio_ui() -> gr.Blocks:
                         label="Override Timeframe Interval",
                     )
 
-                gr.Markdown("CHART OVERLAYS", elem_classes="section-label")
+                gr.Markdown("02 · CHART OVERLAYS", elem_classes="section-label")
                 overlay_checks = gr.CheckboxGroup(
                     choices=["EMA20", "EMA50"],
                     value=[],
@@ -509,7 +521,7 @@ def build_gradio_ui() -> gr.Blocks:
                 )
 
                 submit_btn = gr.Button(
-                    "🚀 Analyze Chart & Forecast Trajectory",
+                    "Analyze Chart & Forecast →",
                     variant="primary",
                     size="lg",
                     elem_id="analyze-btn",
@@ -522,34 +534,37 @@ def build_gradio_ui() -> gr.Blocks:
                         label="Sample TradingView Charts",
                     )
 
-            # ZONE B — Right Outputs
-            with gr.Column(scale=7):
+            # ZONE B — Right Analytics Stage
+            with gr.Column(scale=7, elem_id="sv-results-col"):
                 sanity_output = gr.HTML("", elem_id="sanity-banner")
 
-                with gr.Row(elem_classes="output-row"):
+                with gr.Row(elem_classes="output-row", equal_height=True):
                     with gr.Column(scale=6):
                         signal_output = gr.Markdown(
-                            "### 🚨 PREDICTED SIGNAL: *Awaiting Analysis...*",
+                            "### PREDICTED SIGNAL: *Awaiting Analysis...*\n"
+                            "Upload a chart screenshot or pick a ticker override to generate a 5-class signal and consensus check.",
                             elem_id="signal-zone",
                         )
                     with gr.Column(scale=4):
                         metadata_output = gr.Markdown(
+                            "**Session Status:** `STANDBY`\n\n"
                             "*Upload an image or choose a Manual Override and click Analyze.*",
                             elem_id="metadata-zone",
                         )
 
                 risk_output = gr.Markdown(
-                    "### 🛡️ Risk Management Levels\n*Run analysis to calculate SL / TP / R:R.*",
+                    "### Risk Management Levels\n*Run analysis to calculate Stop-Loss, Take-Profit, and Risk : Reward levels.*",
                     elem_id="risk-card",
                 )
 
                 forecast_chart = gr.Plot(
+                    value=create_awaiting_forecast_figure(),
                     label="Institutional Forecast Terminal",
                     elem_id="chart-container",
                 )
 
                 with gr.Accordion(
-                    "📑 Out-of-Sample Backtesting KPIs & Equity Curve",
+                    "Out-of-Sample Backtesting KPIs & Equity Curve",
                     open=False,
                     elem_id="backtest-accordion",
                 ):
@@ -559,7 +574,10 @@ def build_gradio_ui() -> gr.Blocks:
                                 "*Out-of-sample strategy backtest metrics will appear here after analysis.*"
                             )
                         with gr.Tab("Equity Curve & Drawdown"):
-                            equity_chart = gr.Plot(label="Out-of-Sample Equity Curve")
+                            equity_chart = gr.Plot(
+                                value=_empty_equity_fig("Run analysis to generate equity curve"),
+                                label="Out-of-Sample Equity Curve",
+                            )
 
         submit_btn.click(
             fn=analyze_chart_pipeline,
@@ -575,11 +593,7 @@ def build_gradio_ui() -> gr.Blocks:
             ],
         )
 
-        with gr.Row(elem_id="app-footer"):
-            gr.Markdown(
-                "Created by **aDi** · Stock Vision Predictor · "
-                "*For educational & research purposes only — not financial advice.*"
-            )
+        gr.HTML(build_footer_html(), elem_id="sv-footer-wrap")
 
     return demo
 
@@ -595,5 +609,7 @@ if __name__ == "__main__":
         server_port=server_port,
         inbrowser=in_browser,
         share=False,
+        theme=build_gradio_theme(),
         css=CUSTOM_CSS,
+        head=CUSTOM_HEAD,
     )
