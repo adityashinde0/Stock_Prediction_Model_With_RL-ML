@@ -7,8 +7,7 @@ import logging
 from typing import Any, Dict, List
 
 import numpy as np
-import pandas as pd
-from sklearn.metrics import mean_absolute_percentage_error, mean_squared_error
+from sklearn.metrics import mean_squared_error
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("AccuracyEvaluator")
@@ -24,32 +23,49 @@ class AccuracyEvaluator:
         """
         Calculates percentage of time the prediction correctly guesses UP vs. DOWN movement.
         """
-        if len(y_true) < 2 or len(y_pred) < 2:
+        true_arr = np.asarray(y_true, dtype=float)
+        pred_arr = np.asarray(y_pred, dtype=float)
+        if len(true_arr) < 2 or len(pred_arr) < 2 or len(true_arr) != len(pred_arr):
             return 0.0
 
-        true_diff = np.diff(y_true)
-        pred_diff = np.diff(y_pred)
+        true_diff = np.diff(true_arr)
+        pred_diff = np.diff(pred_arr)
+        valid = np.isfinite(true_diff) & np.isfinite(pred_diff)
+        if not np.any(valid):
+            return 0.0
 
-        # True if both moved in the same direction (both positive or both negative)
-        correct_directions = (true_diff * pred_diff) > 0
-        directional_accuracy = float(np.mean(correct_directions)) * 100.0
-        return round(directional_accuracy, 2)
+        correct_directions = (true_diff[valid] * pred_diff[valid]) > 0
+        return round(float(np.mean(correct_directions)) * 100.0, 2)
 
     @staticmethod
     def evaluate_forecast(y_true: List[float], y_pred: List[float]) -> Dict[str, Any]:
         """
-        Calculates RMSE, MAPE, and Directional Accuracy between true and predicted price curves.
+        Calculates RMSE, MAPE (ignoring zero actuals to avoid division-by-zero blowup),
+        and Directional Accuracy between true and predicted price curves.
         """
-        true_arr = np.array(y_true, dtype=float)
-        pred_arr = np.array(y_pred, dtype=float)
+        true_arr = np.asarray(y_true, dtype=float)
+        pred_arr = np.asarray(y_pred, dtype=float)
 
         if len(true_arr) == 0 or len(pred_arr) == 0 or len(true_arr) != len(pred_arr):
             logger.warning("Invalid arrays passed to evaluate_forecast.")
             return {"rmse": 0.0, "mape": 0.0, "directional_accuracy": 0.0}
 
-        rmse = float(np.sqrt(mean_squared_error(true_arr, pred_arr)))
-        mape = float(mean_absolute_percentage_error(true_arr, pred_arr)) * 100.0
-        da = AccuracyEvaluator.evaluate_directional_accuracy(true_arr, pred_arr)
+        valid = np.isfinite(true_arr) & np.isfinite(pred_arr)
+        if not np.any(valid):
+            return {"rmse": 0.0, "mape": 0.0, "directional_accuracy": 0.0}
+
+        t = true_arr[valid]
+        p = pred_arr[valid]
+
+        rmse = float(np.sqrt(mean_squared_error(t, p)))
+
+        nonzero = t != 0
+        if np.any(nonzero):
+            mape = float(np.mean(np.abs((t[nonzero] - p[nonzero]) / t[nonzero]))) * 100.0
+        else:
+            mape = 0.0
+
+        da = AccuracyEvaluator.evaluate_directional_accuracy(t, p)
 
         return {
             "rmse": round(rmse, 2),
@@ -60,7 +76,6 @@ class AccuracyEvaluator:
 
 # --- Standalone Verification Block ---
 if __name__ == "__main__":
-    # Simulated true price path vs predicted price path
     mock_true = [100.0, 102.0, 101.0, 105.0, 108.0, 107.0]
     mock_pred = [100.0, 103.0, 100.5, 106.0, 109.0, 106.5]
 

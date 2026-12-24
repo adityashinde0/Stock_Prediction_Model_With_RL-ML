@@ -1,0 +1,568 @@
+"""
+Institutional Plotly Charting & Signal-Aware Risk Level Helpers.
+"""
+
+from typing import Any, Dict, List, Optional
+
+import numpy as np
+import pandas as pd
+import plotly.graph_objects as go
+from plotly.subplots import make_subplots
+
+_INTRADAY_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
+
+
+def _price_decimals(price: float) -> int:
+    """Returns 4 decimal places for sub-$10 / FX prices, 2 decimals otherwise."""
+    return 4 if abs(float(price)) < 10.0 else 2
+
+
+def _format_price(price: float) -> str:
+    """Formats a price with 4 decimals when < $10.00, 2 decimals otherwise."""
+    decimals = _price_decimals(price)
+    return f"${float(price):,.{decimals}f}"
+
+
+def calculate_risk_metrics(
+    trajectory: Dict[str, Any],
+    signal_label: str = "BUY",
+) -> Dict[str, Any]:
+    """
+    Derives signal-aware risk management levels from the forecast trajectory:
+      - LONG  (BUY / STRONG BUY)  : SL below entry (lower_bounds[:2]), TP above (max forecast).
+      - SHORT (SELL / STRONG SELL): SL above entry (upper_bounds[:2]), TP below (min forecast).
+      - HOLD  (NEUTRAL / HOLD)    : Watch bounds using forecast range; R:R marked N/A.
+    """
+    upper_bounds = trajectory.get("upper_bounds")
+    lower_bounds = trajectory.get("lower_bounds")
+    forecast_prices = trajectory.get("forecast_prices")
+    if (
+        upper_bounds is None
+        or lower_bounds is None
+        or forecast_prices is None
+        or len(upper_bounds) == 0
+        or len(lower_bounds) == 0
+        or len(forecast_prices) == 0
+    ):
+        raise ValueError(
+            "Trajectory must contain non-empty 'upper_bounds', 'lower_bounds', and 'forecast_prices'."
+        )
+
+    current_price = float(trajectory["last_observed_price"])
+    upper_slice = [float(x) for x in upper_bounds[:2]]
+    lower_slice = [float(x) for x in lower_bounds[:2]]
+    forecast_vals = [float(x) for x in forecast_prices]
+
+    upper_label = signal_label.upper()
+    if "SELL" in upper_label:
+        direction = "SHORT"
+        raw_sl = sum(upper_slice) / len(upper_slice)
+        raw_tp = min(forecast_vals)
+        stop_loss = round(raw_sl, _price_decimals(raw_sl))
+        take_profit = round(raw_tp, _price_decimals(raw_tp))
+        risk = stop_loss - current_price
+        reward = current_price - take_profit
+        rr_ratio = round(reward / risk, 2) if risk > 0 and reward > 0 else float("nan")
+    elif "BUY" in upper_label:
+        direction = "LONG"
+        raw_sl = sum(lower_slice) / len(lower_slice)
+        raw_tp = max(forecast_vals)
+        stop_loss = round(raw_sl, _price_decimals(raw_sl))
+        take_profit = round(raw_tp, _price_decimals(raw_tp))
+        risk = current_price - stop_loss
+        reward = take_profit - current_price
+        rr_ratio = round(reward / risk, 2) if risk > 0 and reward > 0 else float("nan")
+    else:
+        direction = "NEUTRAL"
+        raw_sl = sum(lower_slice) / len(lower_slice)
+        raw_tp = sum(upper_slice) / len(upper_slice)
+        stop_loss = round(raw_sl, _price_decimals(raw_sl))
+        take_profit = round(raw_tp, _price_decimals(raw_tp))
+        rr_ratio = float("nan")
+
+    return {
+        "direction": direction,
+        "current": current_price,
+        "stop_loss": stop_loss,
+        "take_profit": take_profit,
+        "rr_ratio": rr_ratio,
+    }
+
+
+def format_risk_card(metrics: Dict[str, Any]) -> str:
+    """Renders the signal-aware risk metrics as a clean Markdown card."""
+    direction = metrics.get("direction", "LONG")
+    rr_val = metrics["rr_ratio"]
+    has_rr = isinstance(rr_val, (int, float)) and not np.isnan(rr_val)
+    rr_display = f"{rr_val:.2f} : 1" if has_rr else "N/A"
+    rr_icon = "🟢" if has_rr and rr_val >= 1.5 else "🟡"
+
+    if direction == "SHORT":
+        title = "### 🛡️ Risk Management Levels *(Short Setup)*"
+        sl_label = "🔴 **Stop-Loss (Above)**"
+        tp_label = "🟩 **Take-Profit (Below)**"
+    elif direction == "NEUTRAL":
+        title = "### 🛡️ Risk Management Levels *(Neutral Watch Range)*"
+        sl_label = "🟡 **Support Watch**"
+        tp_label = "🟡 **Resistance Watch**"
+    else:
+        title = "### 🛡️ Risk Management Levels *(Long Setup)*"
+        sl_label = "🔴 **Stop-Loss (SL)**"
+        tp_label = "🟩 **Take-Profit (TP)**"
+
+    return (
+        f"{title}\n"
+        f"| Metric | Value |\n"
+        f"|---|---|\n"
+        f"| 📍 **Current Price** | `{_format_price(metrics['current'])}` |\n"
+        f"| {sl_label} | `{_format_price(metrics['stop_loss'])}` |\n"
+        f"| {tp_label} | `{_format_price(metrics['take_profit'])}` |\n"
+        f"| {rr_icon} **Risk : Reward** | `{rr_display}` |"
+    )
+
+
+def create_plotly_forecast_chart(
+    ticker: str,
+    timeframe: str,
+    trajectory: Dict[str, Any],
+    signal_label: str,
+    processed_df: Optional[pd.DataFrame] = None,
+    raw_df: Optional[pd.DataFrame] = None,
+    overlay_choices: Optional[List[str]] = None,
+    risk_metrics: Optional[Dict[str, Any]] = None,
+) -> go.Figure:
+    """
+    Institutional 3-subplot Plotly chart:
+      Row 1 (65%) — Candlestick OHLC history, probability fan forecast cone,
+                    optional EMA20/EMA50 overlays, SL/TP/Current annotations.
+      Row 2 (15%) — Volume bars (color-coded up/down candles).
+      Row 3 (20%) — RSI (14) momentum oscillator with 70/30 reference bands.
+
+    Because TechnicalIndicatorEngine preserves the DatetimeIndex, RSI and EMA
+    overlays align accurately to exact timestamps even when fewer than 60 rows remain.
+    """
+    if overlay_choices is None:
+        overlay_choices = []
+
+    HISTORY_WINDOW = 60
+    date_fmt = "%Y-%m-%d %H:%M" if timeframe in _INTRADAY_INTERVALS else "%Y-%m-%d"
+
+    if "BUY" in signal_label:
+        fc_line_color = "#26a69a"
+        fan_fill_color = "rgba(44, 160, 44, 0.15)"
+    elif "SELL" in signal_label:
+        fc_line_color = "#ef5350"
+        fan_fill_color = "rgba(214, 39, 40, 0.15)"
+    else:
+        fc_line_color = "#ffb74d"
+        fan_fill_color = "rgba(200, 160, 0, 0.12)"
+
+    ohlc_source = raw_df if raw_df is not None else processed_df
+    has_ohlc = (
+        ohlc_source is not None
+        and not ohlc_source.empty
+        and all(c in ohlc_source.columns for c in ["Open", "High", "Low", "Close"])
+        and isinstance(ohlc_source.index, pd.DatetimeIndex)
+    )
+
+    if has_ohlc:
+        ohlc_slice = ohlc_source.tail(HISTORY_WINDOW).sort_index(ascending=True)
+        ohlc_dates = [pd.Timestamp(ts) for ts in ohlc_slice.index]
+    else:
+        ohlc_slice = None
+        raw_hist_dates = trajectory.get("historical_dates")
+        if raw_hist_dates is None or len(raw_hist_dates) == 0:
+            ohlc_dates = []
+        else:
+            ohlc_dates = sorted(
+                [pd.Timestamp(d) for d in pd.to_datetime(raw_hist_dates)]
+            )
+
+    raw_forecast_dates = trajectory.get("forecast_dates")
+    if not ohlc_dates or raw_forecast_dates is None or len(raw_forecast_dates) == 0:
+        return go.Figure().update_layout(
+            template="plotly_dark",
+            title=f"No chart data available for {ticker} ({timeframe.upper()})",
+            plot_bgcolor="rgba(13,15,20,1)",
+            paper_bgcolor="rgba(13,15,20,1)",
+        )
+
+    last_hist_date = ohlc_dates[-1]
+
+    f_df = (
+        pd.DataFrame(
+            {
+                "date": [pd.Timestamp(d) for d in pd.to_datetime(raw_forecast_dates)],
+                "price": trajectory["forecast_prices"],
+                "upper": trajectory["upper_bounds"],
+                "lower": trajectory["lower_bounds"],
+            }
+        )
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    last_close = trajectory["last_observed_price"]
+    price_fmt = ",.4f" if _price_decimals(last_close) == 4 else ",.2f"
+    unc_scale = float(trajectory.get("uncertainty_scale", 1.5))
+    cone_dates = [last_hist_date] + f_df["date"].tolist()
+    cone_prices = [last_close] + f_df["price"].tolist()
+    cone_upper = [last_close] + f_df["upper"].tolist()
+    cone_lower = [last_close] + f_df["lower"].tolist()
+
+    fig = make_subplots(
+        rows=3,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.65, 0.15, 0.20],
+        vertical_spacing=0.03,
+    )
+
+    # ── Row 1: Candlestick OHLC ──────────────────────────────────────────
+    if has_ohlc and ohlc_slice is not None:
+        fig.add_trace(
+            go.Candlestick(
+                x=ohlc_dates,
+                open=ohlc_slice["Open"].tolist(),
+                high=ohlc_slice["High"].tolist(),
+                low=ohlc_slice["Low"].tolist(),
+                close=ohlc_slice["Close"].tolist(),
+                name="OHLC",
+                increasing=dict(line=dict(color="#26a69a", width=1), fillcolor="#26a69a"),
+                decreasing=dict(line=dict(color="#ef5350", width=1), fillcolor="#ef5350"),
+                showlegend=False,
+            ),
+            row=1,
+            col=1,
+        )
+    else:
+        hist_prices = trajectory["historical_prices"]
+        fig.add_trace(
+            go.Scatter(
+                x=ohlc_dates,
+                y=hist_prices[-len(ohlc_dates) :],
+                mode="lines",
+                name="Historical Price",
+                line=dict(color="#90a4ae", width=2),
+            ),
+            row=1,
+            col=1,
+        )
+
+    # ── Row 1: Forecast Probability Fan ──────────────────────────────────
+    fig.add_trace(
+        go.Scatter(
+            x=cone_dates,
+            y=cone_lower,
+            mode="lines",
+            line=dict(width=0),
+            showlegend=False,
+            hoverinfo="skip",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=cone_dates,
+            y=cone_upper,
+            mode="lines",
+            name=f"Forecast Cone (±{unc_scale:.2f}σ)",
+            line=dict(width=0),
+            fill="tonexty",
+            fillcolor=fan_fill_color,
+            hovertemplate=f"Upper: %{{y:{price_fmt}}}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=cone_dates,
+            y=cone_prices,
+            mode="lines+markers",
+            name="14-Period Forecast",
+            line=dict(color=fc_line_color, width=2.2, dash="dot"),
+            marker=dict(size=5, color=fc_line_color, symbol="circle"),
+            hovertemplate=f"%{{x|{date_fmt}}}<br>Forecast: %{{y:{price_fmt}}}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    # ── Row 1: Optional EMA Overlays (using Close consistently) ──────────
+    if ohlc_slice is not None and "Close" in ohlc_slice.columns:
+        ema_source = ohlc_source.sort_index(ascending=True)["Close"]
+        if "EMA20" in overlay_choices:
+            ema20_series = ema_source.ewm(span=20, adjust=False).mean().tail(HISTORY_WINDOW)
+            fig.add_trace(
+                go.Scatter(
+                    x=[pd.Timestamp(ts) for ts in ema20_series.index],
+                    y=ema20_series.tolist(),
+                    mode="lines",
+                    name="EMA 20",
+                    line=dict(color="#e91e63", width=1.3),
+                ),
+                row=1,
+                col=1,
+            )
+        if "EMA50" in overlay_choices:
+            ema50_series = ema_source.ewm(span=50, adjust=False).mean().tail(HISTORY_WINDOW)
+            fig.add_trace(
+                go.Scatter(
+                    x=[pd.Timestamp(ts) for ts in ema50_series.index],
+                    y=ema50_series.tolist(),
+                    mode="lines",
+                    name="EMA 50",
+                    line=dict(color="#cddc39", width=1.3),
+                ),
+                row=1,
+                col=1,
+            )
+
+    # ── Row 2: Volume Bars ───────────────────────────────────────────────
+    if has_ohlc and ohlc_slice is not None and "Volume" in ohlc_slice.columns:
+        vol_colors = [
+            "rgba(38,166,154,0.55)" if c >= o else "rgba(239,83,80,0.55)"
+            for o, c in zip(ohlc_slice["Open"], ohlc_slice["Close"])
+        ]
+        fig.add_trace(
+            go.Bar(
+                x=ohlc_dates,
+                y=ohlc_slice["Volume"].fillna(0).tolist(),
+                name="Volume",
+                marker_color=vol_colors,
+                showlegend=False,
+                hovertemplate="Vol: %{y:,.0f}<extra></extra>",
+            ),
+            row=2,
+            col=1,
+        )
+
+    # ── Row 3: RSI (14) — Right-Aligned to Exact Timestamps ──────────────
+    if processed_df is not None and not processed_df.empty and "RSI" in processed_df.columns:
+        rsi_series = processed_df["RSI"].tail(HISTORY_WINDOW)
+        if isinstance(processed_df.index, pd.DatetimeIndex):
+            rsi_dates = [pd.Timestamp(ts) for ts in rsi_series.index]
+        else:
+            rsi_dates = ohlc_dates[-len(rsi_series) :]
+
+        fig.add_trace(
+            go.Scatter(
+                x=rsi_dates,
+                y=rsi_series.tolist(),
+                mode="lines",
+                name="RSI (14)",
+                line=dict(color="#7986cb", width=1.6),
+                hovertemplate="RSI: %{y:.1f}<extra></extra>",
+            ),
+            row=3,
+            col=1,
+        )
+        fig.add_hrect(y0=70, y1=100, fillcolor="rgba(239,83,80,0.07)", line_width=0, row=3, col=1)
+        fig.add_hrect(y0=0, y1=30, fillcolor="rgba(38,166,154,0.07)", line_width=0, row=3, col=1)
+        for level, ref_label, ref_color in [
+            (70, "OB 70", "rgba(239,83,80,0.55)"),
+            (30, "OS 30", "rgba(38,166,154,0.55)"),
+        ]:
+            fig.add_hline(
+                y=level,
+                line_dash="dash",
+                line_color=ref_color,
+                line_width=1,
+                annotation_text=ref_label,
+                annotation_position="bottom right",
+                annotation_font_size=9,
+                row=3,
+                col=1,
+            )
+
+    # ── Row 1: Annotated SL / TP / Current Price Lines ───────────────────
+    if risk_metrics is not None:
+        current_price = risk_metrics["current"]
+        sl_price = risk_metrics["stop_loss"]
+        tp_price = risk_metrics["take_profit"]
+        direction = risk_metrics.get("direction", "LONG")
+        tp_lbl = "Resistance" if direction == "NEUTRAL" else "TP"
+        sl_lbl = "Support" if direction == "NEUTRAL" else "SL"
+
+        price_annotations = [
+            (current_price, "rgba(144,164,174,0.75)", f"● {_format_price(current_price)}  Current"),
+            (tp_price, "rgba(38,166,154,0.90)", f"▲ {_format_price(tp_price)}  {tp_lbl}"),
+            (sl_price, "rgba(239,83,80,0.90)", f"▼ {_format_price(sl_price)}  {sl_lbl}"),
+        ]
+        for price_level, ann_color, ann_text in price_annotations:
+            fig.add_hline(
+                y=price_level,
+                line_dash="dash",
+                line_color=ann_color,
+                line_width=1.1,
+                annotation_text=ann_text,
+                annotation_position="top right",
+                annotation_font_color=ann_color,
+                annotation_font_size=11,
+                row=1,
+                col=1,
+            )
+
+    fig.update_layout(
+        title=dict(
+            text=(
+                f"<b>{ticker}  ·  {timeframe.upper()}</b>"
+                f"  <span style='color:{fc_line_color};font-size:13px;'>"
+                f"▶ {signal_label}</span>"
+            ),
+            x=0.015,
+            xanchor="left",
+            font=dict(size=15, color="#e0e0e0"),
+        ),
+        template="plotly_dark",
+        hovermode="x unified",
+        showlegend=True,
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="right",
+            x=1,
+            font=dict(size=10, color="#bdbdbd"),
+            bgcolor="rgba(0,0,0,0)",
+        ),
+        margin=dict(l=20, r=135, t=65, b=20),
+        plot_bgcolor="rgba(13,15,20,1)",
+        paper_bgcolor="rgba(13,15,20,1)",
+        xaxis_rangeslider_visible=False,
+        height=620,
+    )
+
+    fig.update_yaxes(
+        title_text="Price",
+        title_font=dict(size=11, color="#78909c"),
+        tickfont=dict(size=10, color="#90a4ae"),
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.05)",
+        zeroline=False,
+        row=1,
+        col=1,
+    )
+    fig.update_yaxes(
+        title_text="Vol",
+        title_font=dict(size=10, color="#78909c"),
+        tickfont=dict(size=8, color="#90a4ae"),
+        showgrid=False,
+        zeroline=False,
+        row=2,
+        col=1,
+    )
+    fig.update_yaxes(
+        title_text="RSI",
+        title_font=dict(size=10, color="#78909c"),
+        tickfont=dict(size=9, color="#90a4ae"),
+        range=[0, 100],
+        showgrid=True,
+        gridcolor="rgba(255,255,255,0.05)",
+        zeroline=False,
+        dtick=20,
+        row=3,
+        col=1,
+    )
+    fig.update_xaxes(
+        showgrid=False,
+        tickfont=dict(size=9, color="#78909c"),
+        zeroline=False,
+        row=3,
+        col=1,
+    )
+    return fig
+
+
+def create_equity_curve_chart(
+    curve_df: pd.DataFrame,
+    ticker: str = "",
+) -> go.Figure:
+    """
+    Renders a 2-subplot Out-of-Sample Equity Curve (Strategy vs Buy-and-Hold)
+    and Underwater Drawdown (%) chart.
+    """
+    if curve_df is None or curve_df.empty:
+        return go.Figure().update_layout(
+            template="plotly_dark",
+            title="No out-of-sample equity curve available",
+            plot_bgcolor="rgba(13,15,20,1)",
+            paper_bgcolor="rgba(13,15,20,1)",
+        )
+
+    dates = [pd.Timestamp(ts) for ts in curve_df.index] if isinstance(curve_df.index, pd.DatetimeIndex) else list(range(len(curve_df)))
+
+    fig = make_subplots(
+        rows=2,
+        cols=1,
+        shared_xaxes=True,
+        row_heights=[0.70, 0.30],
+        vertical_spacing=0.05,
+    )
+
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=curve_df["Portfolio_Value"].tolist(),
+            mode="lines",
+            name="Strategy Equity",
+            line=dict(color="#26a69a", width=2.0),
+            hovertemplate="Strategy: $%{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=curve_df["Benchmark_Value"].tolist(),
+            mode="lines",
+            name="Buy & Hold",
+            line=dict(color="#90a4ae", width=1.6, dash="dash"),
+            hovertemplate="Benchmark: $%{y:,.2f}<extra></extra>",
+        ),
+        row=1,
+        col=1,
+    )
+
+    drawdown = (
+        curve_df["Drawdown_Pct"].tolist()
+        if "Drawdown_Pct" in curve_df.columns
+        else [0.0] * len(dates)
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=dates,
+            y=drawdown,
+            mode="lines",
+            name="Drawdown %",
+            fill="tozeroy",
+            fillcolor="rgba(239,83,80,0.20)",
+            line=dict(color="#ef5350", width=1.3),
+            hovertemplate="DD: %{y:.2f}%<extra></extra>",
+        ),
+        row=2,
+        col=1,
+    )
+
+    title_prefix = f"{ticker} · " if ticker else ""
+    fig.update_layout(
+        title=dict(
+            text=f"<b>{title_prefix}Out-of-Sample Equity Curve & Drawdown</b>",
+            x=0.02,
+            font=dict(size=14, color="#e0e0e0"),
+        ),
+        template="plotly_dark",
+        hovermode="x unified",
+        showlegend=True,
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        margin=dict(l=20, r=20, t=55, b=20),
+        plot_bgcolor="rgba(13,15,20,1)",
+        paper_bgcolor="rgba(13,15,20,1)",
+        height=380,
+    )
+    fig.update_yaxes(title_text="Equity ($)", showgrid=True, gridcolor="rgba(255,255,255,0.05)", row=1, col=1)
+    fig.update_yaxes(title_text="DD (%)", showgrid=True, gridcolor="rgba(255,255,255,0.05)", row=2, col=1)
+    return fig

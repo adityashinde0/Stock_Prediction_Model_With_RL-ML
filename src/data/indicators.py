@@ -1,7 +1,7 @@
 """
 Technical Indicator Engineering Module
 Calculates Momentum, Trend, Volatility, Volume, and Seasonality features
-for ML/RL/DL model feature vectors.
+for ML/DL model feature vectors.
 
 Feature set (21 total):
   Trend      : EMA7, EMA21, EMA50, EMA200
@@ -19,10 +19,13 @@ import numpy as np
 import pandas as pd
 import ta
 
-from src.config import INDICATOR_PARAMS
+from src.config import INDICATOR_PARAMS, get_annualization_factor
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("TechnicalIndicators")
+
+# Minimum bars required for EMA200 warm-up
+MIN_ROWS_REQUIRED = INDICATOR_PARAMS["ema_trend"]
 
 
 class TechnicalIndicatorEngine:
@@ -31,27 +34,28 @@ class TechnicalIndicatorEngine:
     """
 
     @staticmethod
-    def add_all_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    def add_all_indicators(
+        df: pd.DataFrame,
+        interval: str = "1d",
+        ticker: str = "",
+    ) -> pd.DataFrame:
         """
         Computes all 21 institutional quantitative features and returns a
-        cleaned DataFrame with warm-up NaN rows removed.
+        cleaned DataFrame with warm-up NaN rows removed while **preserving**
+        the original DatetimeIndex (or integer index if no DatetimeIndex exists).
 
-        New features vs. original:
-          LogReturn    : ln(P_t / P_{t-1})  — cleaner distributional properties
-          RealizedVol  : 20-day rolling std(LogReturn) × √252 — annualised
-          DistEMA200   : (Adj Close - EMA200) / EMA200 — regime distance
-          ATR_norm     : ATR(14) / Close — normalised intraday bar expansion
-          DayOfWeek_sin/cos : sine/cosine of ISO day-of-week (0=Mon … 6=Sun)
-          Month_sin/cos     : sine/cosine of calendar month (1–12)
-
-        Cyclical features are extracted from the DataFrame's DatetimeIndex
-        BEFORE reset_index(drop=True) to avoid losing timestamp information.
+        Returns an empty DataFrame if input has too few bars to compute indicators.
         """
-        if df.empty or len(df) < 50:
-            logger.warning("DataFrame is too small to calculate technical indicators.")
-            return df
+        if df is None or df.empty or len(df) < 50:
+            logger.warning(
+                f"DataFrame is too small ({0 if df is None else len(df)} rows) "
+                "to calculate technical indicators."
+            )
+            return pd.DataFrame()
 
         data = df.copy()
+        if "Adj Close" not in data.columns and "Close" in data.columns:
+            data["Adj Close"] = data["Close"]
 
         try:
             # ── 1. Exponential Moving Averages ───────────────────────────────
@@ -76,9 +80,9 @@ class TechnicalIndicatorEngine:
                 window_sign=INDICATOR_PARAMS["macd_signal"],
                 fillna=False,
             )
-            data["MACD_line"]   = macd.macd()
+            data["MACD_line"] = macd.macd()
             data["MACD_signal"] = macd.macd_signal()
-            data["MACD_diff"]   = macd.macd_diff()
+            data["MACD_diff"] = macd.macd_diff()
 
             # ── 3. RSI ───────────────────────────────────────────────────────
             data["RSI"] = ta.momentum.RSIIndicator(
@@ -88,8 +92,17 @@ class TechnicalIndicatorEngine:
             ).rsi()
 
             # ── 4. On-Balance Volume ─────────────────────────────────────────
+            if "Volume" in data.columns:
+                volume = data["Volume"].fillna(0.0)
+            else:
+                logger.info("No 'Volume' column found — defaulting volume to 0.0.")
+                volume = pd.Series(0.0, index=data.index, dtype=float)
+            if (volume == 0).all():
+                logger.info(
+                    "All Volume values are zero (common on CFD feeds) — OBV will be flat 0."
+                )
             data["OBV"] = ta.volume.OnBalanceVolumeIndicator(
-                close=data["Adj Close"], volume=data["Volume"], fillna=False
+                close=data["Adj Close"], volume=volume, fillna=False
             ).on_balance_volume()
 
             # ── 5. Bollinger Bands ───────────────────────────────────────────
@@ -99,63 +112,73 @@ class TechnicalIndicatorEngine:
                 window_dev=INDICATOR_PARAMS["bollinger_std"],
                 fillna=False,
             )
-            data["BBH"]      = bb.bollinger_hband_indicator()
-            data["BBL"]      = bb.bollinger_lband_indicator()
+            data["BBH"] = bb.bollinger_hband_indicator()
+            data["BBL"] = bb.bollinger_lband_indicator()
             data["BB_width"] = bb.bollinger_wband()
 
             # ── 6. Simple Percentage Return ──────────────────────────────────
             data["Return"] = data["Adj Close"].pct_change()
 
             # ── 7. Log Return ────────────────────────────────────────────────
-            # ln(P_t / P_{t-1}) — better normality, additive across periods
-            data["LogReturn"] = np.log(
-                data["Adj Close"] / data["Adj Close"].shift(1)
-            )
+            safe_price = data["Adj Close"].where(data["Adj Close"] > 0)
+            data["LogReturn"] = np.log(safe_price / safe_price.shift(1))
 
             # ── 8. Historical Realized Volatility (annualised) ───────────────
-            # 20-day rolling σ of log returns × √252
+            bars_per_year = get_annualization_factor(interval=interval, ticker=ticker)
             data["RealizedVol"] = (
-                data["LogReturn"].rolling(window=20).std() * np.sqrt(252)
+                data["LogReturn"].rolling(window=20).std() * np.sqrt(bars_per_year)
             )
 
             # ── 9. Distance from EMA200 (regime indicator) ───────────────────
-            # Positive → price above trend; negative → below trend
-            data["DistEMA200"] = (data["Adj Close"] - data["EMA200"]) / data["EMA200"]
+            safe_ema200 = data["EMA200"].replace(0, np.nan)
+            data["DistEMA200"] = (data["Adj Close"] - safe_ema200) / safe_ema200
+
+            # ── 9b. Scale-invariant v2_stationary ratio & normalized features ─
+            safe_ema21 = data["EMA21"].replace(0, np.nan)
+            safe_ema50 = data["EMA50"].replace(0, np.nan)
+            safe_adj = data["Adj Close"].replace(0, np.nan)
+            data["EMA7_21_ratio"] = (data["EMA7"] - safe_ema21) / safe_ema21
+            data["EMA21_50_ratio"] = (data["EMA21"] - safe_ema50) / safe_ema50
+            data["EMA50_200_ratio"] = (data["EMA50"] - safe_ema200) / safe_ema200
+            data["MACD_line_norm"] = data["MACD_line"] / safe_adj
+            data["MACD_signal_norm"] = data["MACD_signal"] / safe_adj
+            data["MACD_diff_norm"] = data["MACD_diff"] / safe_adj
+            obv_roll_mean = data["OBV"].rolling(window=20).mean()
+            obv_roll_std = data["OBV"].rolling(window=20).std()
+            data["OBV_zscore"] = np.where(
+                obv_roll_std > 0,
+                (data["OBV"] - obv_roll_mean) / obv_roll_std,
+                0.0,
+            )
 
             # ── 10. Normalised Average True Range ────────────────────────────
-            # ATR(14) / Close → dimensionless intraday volatility measure
             atr = ta.volatility.AverageTrueRange(
                 high=data["High"],
                 low=data["Low"],
                 close=data["Close"],
                 window=14,
                 fillna=False,
-            )
-            data["ATR"]      = atr.average_true_range()
-            data["ATR_norm"] = data["ATR"] / data["Close"]
+            ).average_true_range()
+            safe_close = data["Close"].replace(0, np.nan)
+            data["ATR_norm"] = atr / safe_close
 
-            # ── 11. Cyclical Date Features (from DatetimeIndex) ──────────────
-            # Extracted BEFORE reset_index(drop=True) to retain timestamp info.
-            # Sine/cosine encoding avoids discontinuities at day/month boundaries.
+            # ── 11. Cyclical Date Features ───────────────────────────────────
             if isinstance(data.index, pd.DatetimeIndex):
-                dow   = data.index.dayofweek.astype(float)   # 0=Mon … 6=Sun
-                month = data.index.month.astype(float)        # 1 … 12
-
-                data["DayOfWeek_sin"] = np.sin(2.0 * np.pi * dow   / 7.0)
-                data["DayOfWeek_cos"] = np.cos(2.0 * np.pi * dow   / 7.0)
-                data["Month_sin"]     = np.sin(2.0 * np.pi * month / 12.0)
-                data["Month_cos"]     = np.cos(2.0 * np.pi * month / 12.0)
+                dow = data.index.dayofweek.astype(float)
+                month = data.index.month.astype(float)
+                data["DayOfWeek_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
+                data["DayOfWeek_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
+                data["Month_sin"] = np.sin(2.0 * np.pi * month / 12.0)
+                data["Month_cos"] = np.cos(2.0 * np.pi * month / 12.0)
             elif "Date" in data.columns:
-                dt    = pd.to_datetime(data["Date"])
-                dow   = dt.dt.dayofweek.astype(float)
+                dt = pd.to_datetime(data["Date"])
+                dow = dt.dt.dayofweek.astype(float)
                 month = dt.dt.month.astype(float)
-
-                data["DayOfWeek_sin"] = np.sin(2.0 * np.pi * dow   / 7.0)
-                data["DayOfWeek_cos"] = np.cos(2.0 * np.pi * dow   / 7.0)
-                data["Month_sin"]     = np.sin(2.0 * np.pi * month / 12.0)
-                data["Month_cos"]     = np.cos(2.0 * np.pi * month / 12.0)
+                data["DayOfWeek_sin"] = np.sin(2.0 * np.pi * dow / 7.0)
+                data["DayOfWeek_cos"] = np.cos(2.0 * np.pi * dow / 7.0)
+                data["Month_sin"] = np.sin(2.0 * np.pi * month / 12.0)
+                data["Month_cos"] = np.cos(2.0 * np.pi * month / 12.0)
             else:
-                # Fallback: zero-fill if no datetime information available
                 logger.warning(
                     "No DatetimeIndex or Date column found — "
                     "cyclical date features set to 0."
@@ -163,12 +186,15 @@ class TechnicalIndicatorEngine:
                 for col in ["DayOfWeek_sin", "DayOfWeek_cos", "Month_sin", "Month_cos"]:
                     data[col] = 0.0
 
-            # ── 12. Clean warm-up NaN rows (long-window indicators: EMA200, RealizedVol)
-            clean_data = data.dropna().reset_index(drop=True)
+            # ── 12. Clean warm-up NaN rows while PRESERVING index ────────────
+            clean_data = data.replace([np.inf, -np.inf], np.nan).dropna()
 
-            # Drop the intermediate ATR column (ATR_norm is the normalised form used)
-            if "ATR" in clean_data.columns:
-                clean_data = clean_data.drop(columns=["ATR"])
+            if clean_data.empty:
+                logger.warning(
+                    f"No complete rows remained after indicator warm-up "
+                    f"(input had {len(df)} rows; EMA200 requires ≥ {MIN_ROWS_REQUIRED})."
+                )
+                return pd.DataFrame()
 
             logger.info(
                 f"Feature Engineering Complete. Shape after cleaning: {clean_data.shape}"
@@ -177,15 +203,17 @@ class TechnicalIndicatorEngine:
 
         except Exception as exc:
             logger.error(f"Error computing technical indicators: {exc}")
-            return df
+            return pd.DataFrame()
 
 
 # ── Standalone Verification Block ────────────────────────────────────────────
 if __name__ == "__main__":
     from src.data.fetcher import MarketDataFetcher
 
-    raw_df       = MarketDataFetcher.fetch_data(ticker="BTC-USD", period="2y", interval="1d")
-    processed_df = TechnicalIndicatorEngine.add_all_indicators(raw_df)
+    raw_df = MarketDataFetcher.fetch_data(ticker="BTC-USD", period="2y", interval="1d")
+    processed_df = TechnicalIndicatorEngine.add_all_indicators(
+        raw_df, interval="1d", ticker="BTC-USD"
+    )
 
     NEW_COLS = [
         "LogReturn", "RealizedVol", "DistEMA200",
@@ -197,13 +225,13 @@ if __name__ == "__main__":
     print("\n--- Technical Indicator Engine Verification ---")
     print(f"Total columns     : {len(processed_df.columns)}")
     print(f"Total rows        : {len(processed_df)}")
+    print(f"Index type        : {type(processed_df.index).__name__}")
     print(f"New feature cols  : {NEW_COLS}")
     print()
     print(processed_df[["Adj Close", "LogReturn", "RealizedVol", "DistEMA200", "ATR_norm"]].tail(3))
     print()
     print(processed_df[["DayOfWeek_sin", "DayOfWeek_cos", "Month_sin", "Month_cos"]].tail(3))
 
-    # Sanity: all new cols present and non-null in last row
     for col in NEW_COLS:
         assert col in processed_df.columns, f"MISSING: {col}"
         assert not pd.isna(processed_df[col].iloc[-1]), f"NaN in last row: {col}"

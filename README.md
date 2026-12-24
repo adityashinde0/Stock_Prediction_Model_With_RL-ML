@@ -9,143 +9,116 @@ pinned: false
 ---
 
 <div align="center">
-  <h1>📈 Stock Prediction Model with RL & ML</h1>
+  <h1>📈 Stock Vision Predictor</h1>
   <p>
-    <b>An open-source, multi-modal machine learning system bridging Computer Vision with Quantitative Financial Forecasting.</b>
+    <b>An open-source, multi-modal ML system combining TradingView chart OCR, quantitative technical analysis, supervised signal classification, and BiLSTM trajectory forecasting.</b>
   </p>
 
-[![Python 3.10 | 3.11 | 3.12](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12-blue.svg)](https://www.python.org/)
+[![Python 3.10 - 3.13](https://img.shields.io/badge/Python-3.10%20%7C%203.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.0+-red.svg)](https://pytorch.org/)
+[![Gradio UI](https://img.shields.io/badge/UI-Gradio_5%2B-orange.svg)](https://gradio.app/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Gradio UI](https://img.shields.io/badge/UI-Gradio_4.0%2B-orange.svg)](https://gradio.app/)
 [![CI](https://github.com/adityashinde0/Stock_Prediction_Model_With_RL-ML/actions/workflows/ci.yml/badge.svg)](https://github.com/adityashinde0/Stock_Prediction_Model_With_RL-ML/actions/workflows/ci.yml)
 
 </div>
+
+> **Disclaimer:** This project is strictly for **educational and research purposes**. It does **not** constitute financial, investment, or trading advice.
 
 ---
 
 ## 🚀 Overview
 
-This repository provides an institutional-grade quantitative forecasting and analysis dashboard. By simply uploading a candlestick chart screenshot from TradingView or MetaTrader, the system:
-1. **Extracts Metadata** via GPU-accelerated OCR (identifying Ticker and Timeframe).
-2. **Synchronizes Market Data** in real-time via `yfinance`.
-3. **Engineers 21 Technical Features** including Log Returns, Realized Volatility, ATR, EMA/MACD, and Cyclical Seasonality.
-4. **Predicts 5-Class Trading Signals** (Strong Sell to Strong Buy) using a Random Forest ensemble.
-5. **Forecasts 14-Period Price Trajectories** using a PyTorch Bidirectional LSTM with Temporal Self-Attention and Monte Carlo Dropout for uncertainty estimation.
-6. **Renders a Bloomberg-style Terminal UI** via Gradio & Plotly, complete with candlestick charts, RSI subplots, Stop-Loss/Take-Profit overlays, and risk management metrics.
+Upload a candlestick chart screenshot (e.g., from TradingView) or pick any `yfinance` ticker via Manual Overrides. The pipeline:
+
+1. **Extracts Chart Metadata** via lazy-loaded `EasyOCR` (crops out TradingView's right-hand Watchlist, parses glued `O/H/L/C` Close prices, distinguishes `1m` vs `1M`, normalizes pairs like `XAU/USD`/`GOLD` → `GC=F` and `USOIL` → `CL=F`, and reports honest fallback status when OCR is unavailable).
+2. **Synchronizes Market Data** via `yfinance` with automatic intraday period clamping and in-memory TTL caching (no silent fallback to an unrelated ticker).
+3. **Engineers 21 Technical Features** while preserving the exact `DatetimeIndex` and using asset/interval-aware volatility annualization (`365` for crypto, `252` for equities).
+4. **Predicts 5-Class Trading Signals** (`STRONG SELL` to `STRONG BUY`) using `XGBoost` (or `RandomForestClassifier` fallback) trained chronologically with leak-free quantile binning.
+5. **Forecasts 14-Period Price Trajectories** using a PyTorch **Bidirectional LSTM + Temporal Self-Attention + Monte Carlo Dropout** (with train-only `StandardScaler`, deterministic seeding, safe `weights_only=True` checkpointing, and `MultiOutputRegressor` fallback).
+6. **Evaluates Honestly** via a strictly out-of-sample chronological holdout backtest using **model-predicted signals** (Sharpe, Sortino, Max Drawdown, Win Rate, Profit Factor, Trade Count, and 5-bar directional hit rate).
+7. **Renders a 3-Zone Dark Terminal UI** with Plotly **Candlesticks + Probability Fan + Volume + RSI(14)** subplots, optional EMA20/EMA50 overlays, and signal-aware Long/Short/Neutral risk management levels.
+
+> *Note on repository name:* The current implementation uses **Supervised ML + Deep Learning (BiLSTM + Attention)**. Reinforcement Learning (RL) is not yet implemented.
 
 ---
 
-## 🧠 Core Architecture
+## 🏗️ Project Structure
 
-### 1. Vision & OCR Subsystem (`src/vision/ocr_engine.py`)
-- Uses `EasyOCR` and `OpenCV` to preprocess the chart header.
-- Automatically extracts the Ticker symbol (e.g., `BTC-USD`) and Timeframe (e.g., `1d`, `1h`).
-- Includes a robust sanity checker to warn against massive OCR price divergences.
-
-### 2. Quantitative Feature Engineering (`src/data/indicators.py`)
-Transforms raw OHLCV market data into rich, 21-dimensional feature vectors:
-- **Trend**: EMA (7, 21, 50, 200), Distance from EMA200
-- **Momentum**: MACD (Line, Signal, Diff), RSI (14)
-- **Volatility**: Bollinger Bands, Normalized ATR, 20-Day Annualized Realized Volatility
-- **Returns**: Simple Returns, Log Returns ($\ln(P_t / P_{t-1})$)
-- **Seasonality**: Sine/Cosine Cyclical Encoding of Day-of-Week and Month.
-
-### 3. Deep Learning Inference Engine (`src/models/`)
-- **SignalClassifier**: Quantile-based target classification (Strong Buy / Buy / Hold / Sell / Strong Sell) using Scikit-Learn `RandomForestClassifier` / `XGBoost`.
-- **PriceTrajectoryForecaster**: An advanced PyTorch `nn.Module` featuring a **Bidirectional LSTM with Temporal Self-Attention**.
-  - Includes **Monte Carlo Dropout** inference (running 20 stochastic forward passes) to empirically derive $1.5\sigma$ confidence upper and lower bounds.
-  - Automatically falls back to a Scikit-Learn `MultiOutputRegressor` if PyTorch execution fails.
-
-### 4. Interactive Dashboard (`app.py`)
-- Built using **Gradio Blocks** for a clean, responsive web interface.
-- Dynamic **Plotly** integration rendering professional `go.Candlestick` charts, Probability Fan forecasts (using `tonexty` fills), and dual-subplot RSI layouts.
-- Auto-calculates Risk/Reward ratios based on derived Stop-Loss and Take-Profit bounds.
-
----
-
-## 🧮 Mathematical Formulation
-
-### Deep Learning Uncertainty (MC Dropout)
-Instead of relying on standard deviation approximations, the $1.5\sigma$ confidence bands are derived organically from the neural network's epistemic uncertainty during inference:
-```python
-# 20 stochastic forward passes with active dropout
-mean_returns = mean_over_passes(model(x))
-std_returns  = std_over_passes(model(x))
-
-upper_bounds = mean_returns + 1.5 * std_returns
-lower_bounds = mean_returns - 1.5 * std_returns
+```text
+app.py                      # Gradio 3-zone app orchestration (lazy OCR, narrow GPU leases)
+assets/style.css            # Extracted dark terminal stylesheet
+scripts/
+  train.py                  # Offline v2_stationary training & walk-forward CV CLI
+  eval_ocr.py               # Automated OCR accuracy benchmark across sample screenshots
+src/
+  config.py                 # Centralized paths, v1/v2 FEATURE_COLS, interval limits, annualization
+  data/
+    fetcher.py              # yfinance ingestion, intraday period clamping, TTL cache
+    indicators.py           # v1 raw + v2_stationary scale-invariant features (preserves DatetimeIndex)
+  models/
+    bilstm_arch.py          # PyTorch BiLSTM + Temporal Self-Attention nn.Module
+    signal_classifier.py    # Leak-free XGBoost / RandomForest 5-class classifier
+    forecaster.py           # Leak-free BiLSTM + MC Dropout + split-conformal calibration
+    consensus.py            # Classifier vs trajectory drift agreement gate
+  vision/
+    ocr_engine.py           # Watchlist-aware TradingView OCR & honest fallback
+  backtester/
+    metrics.py              # Sharpe, Sortino, MDD, Win Rate, Profit Factor, equity curve
+    accuracy.py             # RMSE, safe MAPE, Directional Accuracy
+    walk_forward.py         # Expanding-window chronological walk-forward validator
+  ui/
+    charts.py               # 3-subplot Plotly chart, Equity Curve, & signal-aware Risk Card
+tests/                      # Unit & integration tests (conftest + tmp_path isolation)
+pyproject.toml              # pytest & ruff configuration, optional dev/hf extras
 ```
 
-### Institutional Feature: Annualized Realized Volatility
-Calculates the rolling 20-day standard deviation of log returns, annualized:
-```math
-\sigma_{\text{realized}} = \sqrt{252} \times \sqrt{\frac{1}{19} \sum_{i=1}^{20} (R_i - \bar{R})^2}
-```
-Where $R_i = \ln(P_t / P_{t-1})$
-
 ---
 
-## 🛠️ Quickstart Installation
+## 🛠️ Quickstart
 
-### 1. Clone the Repository
+### 1. Clone & Create Virtual Environment
 ```bash
 git clone https://github.com/adityashinde0/Stock_Prediction_Model_With_RL-ML.git
 cd Stock_Prediction_Model_With_RL-ML
-```
 
-### 2. Create a Virtual Environment
-**Windows:**
-```powershell
 python -m venv .venv
-.\.venv\Scripts\Activate.ps1
-```
-**macOS / Linux:**
-```bash
-python3 -m venv .venv
-source .venv/bin/activate
+# Windows: .\.venv\Scripts\Activate.ps1
+# macOS/Linux: source .venv/bin/activate
 ```
 
-### 3. Install Dependencies
+### 2. Install Dependencies
 ```bash
-# Upgrade pip
 pip install --upgrade pip
-
-# Install PyTorch (GPU recommended)
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
-
-# Install required packages
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # or cu121 for GPU
 pip install -r requirements.txt
+pip install -e ".[dev]" --no-deps
 ```
-*(Note for Linux users: Ensure you have `libgl1`, `libglib2.0-0`, and `libgomp1` installed via `apt-get` for OpenCV headless support).*
+*(For Hugging Face ZeroGPU Spaces, install `spaces` via `pip install ".[hf]"` or add it to your Space environment.)*
+
+### 3. Train Models Offline (Recommended)
+```bash
+python scripts/train.py --ticker BTC-USD --period 2y --interval 1d --horizon 14
+```
+Saves `models/signal_classifier.pkl`, `models/dl_forecaster.pth`, and `models/training_metrics.json`.
 
 ### 4. Launch the Dashboard
 ```bash
 python app.py
 ```
-Open your browser to `http://127.0.0.1:7860`. The models will automatically fetch market data and train themselves on the first run.
+Open `http://127.0.0.1:7860`. (Set `GRADIO_INBROWSER=1` to auto-open a browser tab.)
 
 ---
 
-## 🧪 CI/CD & Testing
-This repository includes a comprehensive GitHub Actions workflow (`.github/workflows/ci.yml`) that validates the entire pipeline (OCR, Feature Engineering, Signal Classification, and DL Forecasting) against Python 3.10, 3.11, and 3.12 matrices. 
+## 🧪 Testing & Linting
 
-To run the integration tests locally:
 ```bash
-pytest tests/ -v
+ruff check src/ tests/ scripts/ app.py
+pytest --cov=src --cov-report=term-missing
 ```
 
----
-
-## 🤝 Contributing
-This is an open-source project. Contributions, issues, and feature requests are highly welcome! 
-1. Fork the Project
-2. Create your Feature Branch (`git checkout -b feature/AmazingFeature`)
-3. Commit your Changes (`git commit -m 'Add some AmazingFeature'`)
-4. Push to the Branch (`git push origin feature/AmazingFeature`)
-5. Open a Pull Request
+All tests are offline and isolate saved artifacts using `tmp_path` so local `models/` checkpoints are never overwritten.
 
 ---
 
 ## 📄 License
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
+Licensed under the MIT License — see [LICENSE](LICENSE).

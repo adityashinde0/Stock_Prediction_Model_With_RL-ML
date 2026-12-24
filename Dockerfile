@@ -1,35 +1,39 @@
 # Use official lightweight Python 3.11 runtime
 FROM python:3.11-slim
 
-# Set working directory inside container
 WORKDIR /app
 
-# Prevent Python from writing bytecode (.pyc) and buffer stdout
-ENV PYTHONDONTWRITEBYTECODE=1
-ENV PYTHONUNBUFFERED=1
-# Tell Gradio to listen on all network interfaces
-ENV GRADIO_SERVER_NAME="0.0.0.0"
-ENV GRADIO_SERVER_PORT="7860"
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    GRADIO_SERVER_NAME="0.0.0.0" \
+    GRADIO_SERVER_PORT="7860" \
+    GRADIO_INBROWSER="0"
 
-# Install Linux system dependencies required for OpenCV and EasyOCR
+# Install Linux system dependencies required for OpenCV, EasyOCR, and OpenMP
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
+    libgomp1 \
     build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Copy requirements and install dependencies
+# Create non-root user
+RUN useradd --create-home --shell /bin/bash appuser
+
 COPY requirements.txt .
 
-# Install PyTorch CPU-only first to save container image size, then install remaining requirements
+# Install CPU-only PyTorch first to keep container image compact
 RUN pip install --no-cache-dir torch torchvision --index-url https://download.pytorch.org/whl/cpu && \
     pip install --no-cache-dir -r requirements.txt
 
-# Copy application source code
-COPY . .
+COPY --chown=appuser:appuser . .
+RUN mkdir -p /app/models /app/data/sample_charts && chown -R appuser:appuser /app/models /app/data
 
-# Expose default Gradio port
+USER appuser
+
 EXPOSE 7860
 
-# Launch application
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 \
+    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7860/')" || exit 1
+
 CMD ["python", "app.py"]

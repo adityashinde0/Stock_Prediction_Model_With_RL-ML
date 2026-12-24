@@ -39,3 +39,4 @@ data/sample_charts/*
 !data/sample_charts/.gitkeep
 models/*.pth
 models/*.pkl
+models/*.sha256

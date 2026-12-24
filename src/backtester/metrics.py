@@ -1,15 +1,16 @@
 """
 Financial Strategy Backtester Module
-Simulates trading based on model signals and calculates Sharpe Ratio, Max Drawdown, and Cumulative Returns.
+Simulates trading based on model signals and calculates Sharpe Ratio, Sortino Ratio,
+Max Drawdown, Win Rate, Profit Factor, Trade Count, and Cumulative Returns.
 """
 
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, List
 
 import numpy as np
 import pandas as pd
 
-from src.config import INITIAL_CAPITAL, TRANSACTION_FEE
+from src.config import INITIAL_CAPITAL, TRANSACTION_FEE, get_annualization_factor
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("StrategyBacktester")
@@ -24,78 +25,157 @@ class StrategyBacktester:
         self.initial_capital = initial_capital
         self.fee = fee
 
-    def run_backtest(self, df: pd.DataFrame, signal_column: str = "Signal") -> Dict[str, Any]:
+    def run_backtest(
+        self,
+        df: pd.DataFrame,
+        signal_column: str = "Signal",
+        interval: str = "1d",
+        ticker: str = "",
+        risk_free_rate: float = 0.0,
+        return_curve: bool = False,
+    ) -> Any:
         """
         Runs a simulation over historical data where:
           - BUY (3) / STRONG BUY (4) -> Enter 100% Long
           - SELL (1) / STRONG SELL (0) -> Exit to 100% Cash
-          - NEUTRAL (2) -> Hold current position
+          - NEUTRAL (2) or NaN -> Hold current position
+
+        When `return_curve=True`, returns `(metrics_dict, curve_df)`.
         """
-        data = df.copy().reset_index(drop=True)
-        if signal_column not in data.columns:
+        if df is None or df.empty:
+            raise ValueError("Cannot run backtest on an empty DataFrame.")
+        if signal_column not in df.columns:
             raise ValueError(f"Column '{signal_column}' not found in DataFrame for backtesting.")
+        if "Adj Close" not in df.columns:
+            raise ValueError("Column 'Adj Close' not found in DataFrame for backtesting.")
 
-        cash = self.initial_capital
+        data = df.copy()
+        cash = float(self.initial_capital)
         shares = 0.0
-        portfolio_values = []
+        entry_equity = 0.0
         position = 0  # 0 = Cash, 1 = Long
+        last_valid_price = 0.0
+        portfolio_values: List[float] = []
+        trade_returns: List[float] = []
 
-        for i, row in data.iterrows():
+        for _, row in data.iterrows():
             price = float(row["Adj Close"])
-            signal = int(row[signal_column])
+            raw_sig = row[signal_column]
 
-            # Buy Signal: Move from Cash to Long
-            if signal in [3, 4] and position == 0:
-                shares = (cash * (1.0 - self.fee)) / price
-                cash = 0.0
-                position = 1
-            # Sell Signal: Move from Long to Cash
-            elif signal in [0, 1] and position == 1:
-                cash = shares * price * (1.0 - self.fee)
-                shares = 0.0
-                position = 0
+            if pd.isna(price) or price <= 0:
+                portfolio_values.append(cash + (shares * last_valid_price))
+                continue
 
-            # Calculate daily total equity
-            current_value = cash + (shares * price)
-            portfolio_values.append(current_value)
+            last_valid_price = price
+
+            if pd.notna(raw_sig):
+                signal = int(raw_sig)
+                if signal in (3, 4) and position == 0:
+                    entry_equity = cash
+                    shares = (cash * (1.0 - self.fee)) / price
+                    cash = 0.0
+                    position = 1
+                elif signal in (0, 1) and position == 1:
+                    cash = shares * price * (1.0 - self.fee)
+                    if entry_equity > 0:
+                        trade_returns.append((cash - entry_equity) / entry_equity)
+                    shares = 0.0
+                    position = 0
+
+            portfolio_values.append(cash + (shares * price))
 
         data["Portfolio_Value"] = portfolio_values
         data["Strategy_Return"] = data["Portfolio_Value"].pct_change().fillna(0.0)
+        valid_bench = data["Adj Close"].where(data["Adj Close"] > 0).ffill()
+        non_na_bench = valid_bench.dropna()
+        first_price = float(non_na_bench.iloc[0]) if not non_na_bench.empty else 0.0
         data["Benchmark_Value"] = (
-            self.initial_capital * (data["Adj Close"] / data["Adj Close"].iloc[0])
+            self.initial_capital * (valid_bench.bfill() / first_price)
+            if first_price > 0
+            else self.initial_capital
         )
 
-        return self.calculate_metrics(data)
+        rolling_max = data["Portfolio_Value"].cummax()
+        data["Drawdown_Pct"] = (
+            (data["Portfolio_Value"] - rolling_max) / rolling_max.replace(0, np.nan)
+        ).fillna(0.0) * 100.0
 
-    def calculate_metrics(self, data: pd.DataFrame) -> Dict[str, Any]:
+        metrics = self.calculate_metrics(
+            data,
+            trade_returns=trade_returns,
+            interval=interval,
+            ticker=ticker,
+            risk_free_rate=risk_free_rate,
+        )
+        if return_curve:
+            curve_cols = ["Adj Close", "Portfolio_Value", "Benchmark_Value", "Drawdown_Pct", "Strategy_Return"]
+            return metrics, data[curve_cols].copy()
+        return metrics
+
+    def calculate_metrics(
+        self,
+        data: pd.DataFrame,
+        trade_returns: List[float] | None = None,
+        interval: str = "1d",
+        ticker: str = "",
+        risk_free_rate: float = 0.0,
+    ) -> Dict[str, Any]:
         """
-        Computes financial KPIs: Total Return, Benchmark Return, Sharpe Ratio, and Max Drawdown.
+        Computes financial KPIs: Total Return, Benchmark Return, Sharpe Ratio,
+        Sortino Ratio, Max Drawdown, Win Rate, Profit Factor, and Closed Trade Count.
         """
+        if data is None or data.empty:
+            raise ValueError("Cannot compute metrics on an empty DataFrame.")
+
         final_value = float(data["Portfolio_Value"].iloc[-1])
         total_return = ((final_value - self.initial_capital) / self.initial_capital) * 100.0
 
         benchmark_final = float(data["Benchmark_Value"].iloc[-1])
         benchmark_return = ((benchmark_final - self.initial_capital) / self.initial_capital) * 100.0
 
-        # Annualized Sharpe Ratio (assuming 252 trading days for daily intervals)
-        mean_ret = np.mean(data["Strategy_Return"])
-        std_ret = np.std(data["Strategy_Return"])
-        sharpe_ratio = 0.0
-        if std_ret > 0:
-            sharpe_ratio = float((mean_ret / std_ret) * np.sqrt(252))
+        bars_per_year = get_annualization_factor(interval=interval, ticker=ticker)
+        rf_per_bar = risk_free_rate / bars_per_year
+        excess_returns = data["Strategy_Return"] - rf_per_bar
 
-        # Maximum Drawdown (MDD)
+        mean_ret = float(np.mean(excess_returns))
+        std_ret = float(np.std(excess_returns))
+        sharpe_ratio = (mean_ret / std_ret) * np.sqrt(bars_per_year) if std_ret > 0 else 0.0
+
+        downside = excess_returns[excess_returns < 0]
+        downside_std = float(np.std(downside)) if len(downside) > 0 else 0.0
+        sortino_ratio = (
+            (mean_ret / downside_std) * np.sqrt(bars_per_year) if downside_std > 0 else 0.0
+        )
+
         rolling_max = data["Portfolio_Value"].cummax()
-        drawdown = (data["Portfolio_Value"] - rolling_max) / rolling_max
-        max_drawdown = float(drawdown.min()) * 100.0
+        drawdown = (data["Portfolio_Value"] - rolling_max) / rolling_max.replace(0, np.nan)
+        max_drawdown = float(drawdown.min()) * 100.0 if drawdown.notna().any() else 0.0
+
+        trades = trade_returns or []
+        total_trades = len(trades)
+        wins = [r for r in trades if r > 0]
+        losses = [r for r in trades if r <= 0]
+        win_rate = (len(wins) / total_trades * 100.0) if total_trades > 0 else 0.0
+
+        gross_profit = sum(wins)
+        gross_loss = abs(sum(losses))
+        profit_factor = (
+            round(gross_profit / gross_loss, 2)
+            if gross_loss > 0
+            else (float("inf") if gross_profit > 0 else 0.0)
+        )
 
         return {
             "initial_capital": self.initial_capital,
             "final_portfolio_value": round(final_value, 2),
             "strategy_total_return_pct": round(total_return, 2),
             "benchmark_hold_return_pct": round(benchmark_return, 2),
-            "sharpe_ratio": round(sharpe_ratio, 2),
+            "sharpe_ratio": round(float(sharpe_ratio), 2),
+            "sortino_ratio": round(float(sortino_ratio), 2),
             "max_drawdown_pct": round(max_drawdown, 2),
+            "total_trades": total_trades,
+            "win_rate_pct": round(win_rate, 2),
+            "profit_factor": profit_factor,
         }
 
 
@@ -105,24 +185,32 @@ if __name__ == "__main__":
     from src.data.indicators import TechnicalIndicatorEngine
     from src.models.signal_classifier import SignalClassifier
 
-    logger.info("Running backtest verification on BTC-USD...")
+    logger.info("Running out-of-sample backtest verification on BTC-USD...")
     raw_df = MarketDataFetcher.fetch_data(ticker="BTC-USD", period="2y", interval="1d")
-    processed_df = TechnicalIndicatorEngine.add_all_indicators(raw_df)
+    processed_df = TechnicalIndicatorEngine.add_all_indicators(
+        raw_df, interval="1d", ticker="BTC-USD"
+    )
 
     classifier = SignalClassifier()
-    classifier.train(processed_df)
+    classifier.train(processed_df, ticker="BTC-USD", interval="1d")
 
-    # Generate historical signals for backtesting
-    processed_df = classifier.create_target_labels(processed_df)
-    processed_df.rename(columns={"Target": "Signal"}, inplace=True)
+    # Evaluate on the strictly out-of-sample last 20% chronological slice using MODEL predictions
+    split_idx = int(len(processed_df) * 0.8)
+    oos_df = processed_df.iloc[split_idx:].copy()
+    oos_df["Signal"] = classifier.predict_series(oos_df)
 
     backtester = StrategyBacktester()
-    results = backtester.run_backtest(processed_df, signal_column="Signal")
+    results = backtester.run_backtest(
+        oos_df, signal_column="Signal", interval="1d", ticker="BTC-USD"
+    )
 
-    print("\n--- Financial Strategy Backtester Verification Result ---")
+    print("\n--- Financial Strategy Backtester Verification (Out-of-Sample) ---")
     print(f"Initial Capital         : ${results['initial_capital']}")
     print(f"Final Portfolio Value   : ${results['final_portfolio_value']}")
     print(f"Strategy Total Return   : {results['strategy_total_return_pct']}%")
     print(f"Buy-and-Hold Benchmark  : {results['benchmark_hold_return_pct']}%")
     print(f"Annualized Sharpe Ratio : {results['sharpe_ratio']}")
+    print(f"Annualized Sortino Ratio: {results['sortino_ratio']}")
     print(f"Maximum Drawdown        : {results['max_drawdown_pct']}%")
+    print(f"Closed Trades / WinRate : {results['total_trades']} / {results['win_rate_pct']}%")
+    print(f"Profit Factor           : {results['profit_factor']}")
