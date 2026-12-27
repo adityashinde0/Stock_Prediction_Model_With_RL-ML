@@ -34,8 +34,8 @@ FALLBACK_TICKERS: List[str] = [
     "GC=F",
     "CL=F",
 ]
-DEFAULT_TIMEFRAME = "1d"  # Valid yfinance intervals: 1m, 5m, 15m, 30m, 1h, 1d, 1wk
-SUPPORTED_TIMEFRAMES: List[str] = ["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]
+DEFAULT_TIMEFRAME = "1d"  # Valid yfinance intervals: 1m, 5m, 15m, 30m, 1h, 1d, 1wk, 1mo
+SUPPORTED_TIMEFRAMES: List[str] = ["1m", "5m", "15m", "30m", "1h", "1d", "1wk", "1mo"]
 
 # Maximum supported lookback period per yfinance intraday interval
 INTRADAY_MAX_PERIOD: Dict[str, str] = {
@@ -48,6 +48,26 @@ INTRADAY_MAX_PERIOD: Dict[str, str] = {
     "90m": "60d",
     "1h": "730d",
 }
+
+# Recommended minimum lookback period per interval so EMA200 warm-up (>=200 bars) succeeds
+INTERVAL_RECOMMENDED_PERIOD: Dict[str, str] = {
+    "1m": "7d",
+    "2m": "60d",
+    "5m": "60d",
+    "15m": "60d",
+    "30m": "60d",
+    "60m": "730d",
+    "90m": "60d",
+    "1h": "730d",
+    "1d": "2y",
+    "1wk": "10y",
+    "1mo": "max",
+}
+
+
+def get_recommended_period(interval: str, default_period: str = "2y") -> str:
+    """Returns an interval-aware lookback period that satisfies EMA200 warm-up where possible."""
+    return INTERVAL_RECOMMENDED_PERIOD.get(str(interval).strip().lower(), default_period)
 
 # Approximate bars per year for volatility / Sharpe annualization
 INTERVAL_BARS_PER_YEAR_EQUITY: Dict[str, float] = {

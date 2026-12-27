@@ -38,7 +38,7 @@ Upload a candlestick chart screenshot (e.g., from TradingView) or pick any `yfin
 6. **Evaluates Honestly** via a strictly out-of-sample chronological holdout backtest using **model-predicted signals** (Sharpe, Sortino, Max Drawdown, Win Rate, Profit Factor, Closed/Open Trade tracking, and 5-bar directional hit rate).
 7. **Renders a Light Sage-Ivory Botanical Editorial UI (`Gradio 6+`)** with Plotly **Candlesticks + Probability Fan + Volume + RSI(14)** subplots, optional EMA20/EMA50 overlays, Equity Curve & Drawdown tabs, and signal-aware Long/Short/Neutral risk management levels.
 
-> *Note on RL status:* The active pipeline uses **Supervised ML (`SignalClassifier`) + Deep Learning (`PriceTrajectoryForecaster` BiLSTM + Attention)**. Reinforcement Learning (RL) referenced in the Space title is **not yet implemented** and is scoped for future work in [`docs/agile/BACKLOG.md`](docs/agile/BACKLOG.md).
+> *Note on RL status:* Alongside the active **Supervised ML (`SignalClassifier`) + Deep Learning (`PriceTrajectoryForecaster` BiLSTM + Attention)** pipeline, an offline **Gymnasium-compatible RL module (`src/models/rl_agent.py`: `TradingEnvironment` + `DQNTradingAgent`)** is now available via `scripts/train.py --train-rl` for side-by-side out-of-sample benchmarking against `SignalClassifier`.
 
 ---
 
@@ -69,8 +69,9 @@ src/
   models/
     _integrity.py           # Shared SHA-256 sidecar writer & constant-time verifier
     bilstm_arch.py          # PyTorch BiLSTM + Temporal Self-Attention nn.Module
-    signal_classifier.py    # Leak-free XGBoost / RandomForest 5-class classifier
+    signal_classifier.py    # Leak-free XGBoost / RandomForest 5-class classifier (+ multi-asset)
     forecaster.py           # Leak-free BiLSTM + MC Dropout + split-conformal calibration
+    rl_agent.py             # Gymnasium-compatible TradingEnvironment & offline DQNTradingAgent
     consensus.py            # Classifier vs trajectory drift agreement gate
   vision/
     ocr_engine.py           # Watchlist-aware TradingView OCR & honest fallback
@@ -110,9 +111,16 @@ pip install -e ".[dev]" --no-deps
 
 ### 3. Train Models Offline (Recommended)
 ```bash
-python scripts/train.py --ticker BTC-USD --period 2y --interval 1d --horizon 14 --schema v2_stationary --folds 3
+# Single-asset v2_stationary training + walk-forward CV
+python scripts/train.py --ticker BTC-USD --period auto --interval 1d --horizon 14 --schema v2_stationary --folds 3
+
+# Multi-asset v2_stationary classifier pretraining (per-asset purge gaps)
+python scripts/train.py --tickers BTC-USD,AAPL,MSFT,EURUSD=X --interval 1d --schema v2_stationary
+
+# Optional RL DQN agent training & side-by-side OOS benchmark vs SignalClassifier
+python scripts/train.py --ticker BTC-USD --interval 1d --train-rl --rl-episodes 15
 ```
-Saves `models/signal_classifier.pkl`, `models/dl_forecaster.pth`, matching `.sha256` sidecars, and `models/training_metrics.json`. Use `--schema v1_raw` if training a legacy 21-feature checkpoint, or `--folds` to adjust expanding-window walk-forward CV splits.
+Saves `models/signal_classifier.pkl`, `models/dl_forecaster.pth` (and optional `models/rl_dqn_agent.pth`), matching `.sha256` sidecars, and `models/training_metrics.json`. Use `--schema v1_raw` for legacy 21-feature checkpoints, `--period auto` for interval-aware lookback (`1wk` → `10y`, `1mo` → `max`), or `--folds` to adjust expanding-window walk-forward CV splits.
 
 ### 4. Launch the Dashboard
 ```bash

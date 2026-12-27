@@ -41,6 +41,7 @@ from src.config import (
     MODELS_DIR,
     SAMPLE_CHARTS_DIR,
     SUPPORTED_TIMEFRAMES,
+    get_recommended_period,
 )
 from src.data.fetcher import MarketDataFetcher
 from src.data.indicators import TechnicalIndicatorEngine
@@ -250,9 +251,10 @@ def analyze_chart_pipeline(
     safe_tf = html.escape(str(final_tf))
 
     # ── 2. Market Data & Feature Engineering ────────────────────────────
-    progress(0.35, desc=f"Fetching {final_ticker} ({final_tf}) market data...")
+    fetch_period = get_recommended_period(final_tf, default_period="2y")
+    progress(0.35, desc=f"Fetching {final_ticker} ({final_tf} · {fetch_period}) market data...")
     raw_df = MarketDataFetcher.fetch_data(
-        ticker=final_ticker, period="2y", interval=final_tf, allow_fallback=False
+        ticker=final_ticker, period=fetch_period, interval=final_tf, allow_fallback=False
     )
     if raw_df.empty:
         error_msg = (
@@ -465,7 +467,7 @@ def analyze_chart_pipeline(
         )
 
     trained_ticker = active_classifier.metadata.get("trained_ticker")
-    if trained_ticker and trained_ticker not in ("UNKNOWN", final_ticker):
+    if trained_ticker and trained_ticker not in ("UNKNOWN", "MULTI_ASSET", final_ticker):
         banner_kind = "warn"
         banner_messages.append(
             f"ℹ️ Global checkpoint was trained on <code>{html.escape(str(trained_ticker))}</code>; "

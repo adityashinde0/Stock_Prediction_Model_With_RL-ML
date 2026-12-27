@@ -194,7 +194,89 @@ class SignalClassifier:
         )
         train_df = raw.iloc[:safe_train_end].copy()
         test_df = raw.iloc[split_idx:].copy()
+        return self._fit_from_splits(
+            train_df=train_df,
+            test_df=test_df,
+            forward_periods=forward_periods,
+            ticker=ticker or "UNKNOWN",
+            interval=interval,
+            save=save,
+        )
 
+    def train_multi_asset(
+        self,
+        frames_by_ticker: Dict[str, pd.DataFrame],
+        forward_periods: int = 5,
+        interval: str = "1d",
+        train_ratio: float = 0.8,
+        save: bool = True,
+    ) -> Dict[str, Any]:
+        """
+        Trains a single scale-invariant classifier across multiple assets without
+        cross-asset target shift leakage or interleaved chronological sorting.
+        Each asset computes its own Forward_Return and purge gap before pooling.
+        """
+        if not frames_by_ticker:
+            raise ValueError("frames_by_ticker must not be empty.")
+        if not (0.5 <= train_ratio < 1.0):
+            raise ValueError("train_ratio must be in [0.5, 1.0).")
+
+        train_parts: List[pd.DataFrame] = []
+        test_parts: List[pd.DataFrame] = []
+        included_assets: List[str] = []
+
+        for sym, df in frames_by_ticker.items():
+            if df is None or df.empty:
+                continue
+            ordered = df.sort_index() if not df.index.is_monotonic_increasing else df
+            self._validate_features(ordered, context=f"SignalClassifier.train_multi_asset[{sym}]", allow_nan=True)
+
+            raw = ordered.copy()
+            raw["Forward_Return"] = raw["Adj Close"].shift(-forward_periods) / raw["Adj Close"] - 1.0
+            raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
+            if len(raw) < 20:
+                continue
+            if not np.isfinite(raw["Forward_Return"].to_numpy(dtype=np.float64, copy=False)).all():
+                raise ValueError(f"Non-finite forward returns detected for asset '{sym}'.")
+
+            split_idx = max(1, int(len(raw) * train_ratio))
+            safe_train_end = (
+                max(15, split_idx - forward_periods)
+                if split_idx > forward_periods + 15
+                else split_idx
+            )
+            train_parts.append(raw.iloc[:safe_train_end].copy())
+            test_parts.append(raw.iloc[split_idx:].copy())
+            included_assets.append(sym)
+
+        if not train_parts or not test_parts:
+            raise ValueError("No assets had sufficient labeled rows (>= 20) for multi-asset training.")
+
+        train_df = pd.concat(train_parts, axis=0, ignore_index=True)
+        test_df = pd.concat(test_parts, axis=0, ignore_index=True)
+        result = self._fit_from_splits(
+            train_df=train_df,
+            test_df=test_df,
+            forward_periods=forward_periods,
+            ticker="MULTI_ASSET",
+            interval=interval,
+            save=False,
+        )
+        self.metadata["trained_assets"] = included_assets
+        if save:
+            self.save_model()
+        return result
+
+    def _fit_from_splits(
+        self,
+        train_df: pd.DataFrame,
+        test_df: pd.DataFrame,
+        forward_periods: int,
+        ticker: str,
+        interval: str,
+        save: bool,
+    ) -> Dict[str, Any]:
+        """Fits model and quantile thresholds strictly on ``train_df``, evaluates on ``test_df``."""
         quantiles = self.compute_quantiles(train_df["Forward_Return"])
         # Apply train quantiles to both splits (using precomputed Forward_Return directly)
         q15, q40, q60, q85 = quantiles["q15"], quantiles["q40"], quantiles["q60"], quantiles["q85"]

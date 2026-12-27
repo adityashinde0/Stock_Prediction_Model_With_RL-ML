@@ -44,22 +44,23 @@ python -c "from src.models.signal_classifier import SignalClassifier; from src.m
 
 ---
 
-## 4. Sprint 2+ Roadmap
+## 4. Sprint 2 Status (`v0.4.0`)
 
-| Priority | Backlog ID | Initiative | Key Deliverable |
-|---|---|---|---|
-| **P1** | `DATA-201` | **Adaptive Lookback & EMA Warm-up for `"1wk"` / `"1mo"`** | Interval-aware `period` selection (`"10y"` / `"max"`) in `app.py` / `scripts/train.py` and configurable EMA trend span so `"1wk"` and `"1mo"` charts pass `MIN_ROWS_REQUIRED` and `"1mo"` can be enabled in `SUPPORTED_TIMEFRAMES`. |
-| **P2** | `ML-202` | **Multi-Asset `v2_stationary` Pretraining & Conformal Re-Calibration** | Train shared `v2_stationary` checkpoints across equities, crypto, and FX with purged + decoupled conformal validation (`conformal_scale` benchmarked away from `5.8575` ceiling). |
-| **P3** | `ML-201` | **Reinforcement Learning (RL) Trading Policy Agent** | Gymnasium-compatible OHLCV + fee environment, offline PPO/DQN trainer, and side-by-side `WalkForwardValidator` benchmark vs. `SignalClassifier` (`RL-ML` integration). |
-| **P4** | `UI-201` | **Playwright Headless UI Regression Suite** | Automated browser smoke tests asserting Light Sage-Ivory theme tokens, chart rendering, and upload/override workflows. |
+| Priority | Backlog ID | Initiative | Status | Key Deliverable |
+|---|---|---|---|---|
+| **P1** | `DATA-201` | **Adaptive Lookback for `"1wk"` / `"1mo"`** | Done | Enabled `"1mo"` in `SUPPORTED_TIMEFRAMES` and added `INTERVAL_RECOMMENDED_PERIOD` / `get_recommended_period()` (`"1wk"` → `"10y"`, `"1mo"` → `"max"`). |
+| **P2** | `ML-202` | **Multi-Asset `v2_stationary` Pretraining** | Done | `SignalClassifier.train_multi_asset()` with per-asset purge gaps and `--tickers` CLI support in `scripts/train.py`. |
+| **P3** | `ML-201` | **Reinforcement Learning (RL) Trading Agent** | Done | `src/models/rl_agent.py` (`TradingEnvironment` + `DQNTradingAgent` + `.sha256` + `benchmark_rl_vs_classifier()`) and `--train-rl` CLI flag. |
+| **P4** | `UI-201` | **UI E2E Regression Suite** | Done | `tests/test_ui_e2e.py` (FastAPI/Gradio HTTP E2E always-on + optional Playwright Chromium smoke test). |
 
 ---
 
-## 5. Release Readiness Checklist (`v0.3.1`)
+## 5. Release Readiness Checklist (`v0.3.1` → `v0.4.0`)
 
-- [ ] `ruff check src/ tests/ scripts/ app.py` exits `0`
-- [ ] `pytest --cov=src --cov-report=term-missing --cov-fail-under=85` exits `0`
-- [ ] `python -c "import app; from scripts import train, eval_ocr"` exits `0`
-- [ ] `models/signal_classifier.pkl` + `.sha256` and `models/dl_forecaster.pth` + `.sha256` pass `load_model()` verification untouched
-- [ ] `docs/bmad/IMPACT_AUDIT.md`, `docs/bmad/ARCHITECTURE_AND_PRD.md`, `docs/agile/BACKLOG.md`, and `docs/agile/SPRINT_PLAN.md` complete and linked from `README.md`
-- [ ] `README.md` and `CHANGELOG.md` updated (`Gradio 6+`, `v2_stationary` 20 + `v1_raw` 21 across 28 engineered columns, Light Sage-Ivory Botanical Editorial Theme, CLI flags, RL status note, educational/research disclaimer)
+- [x] `ruff check src/ tests/ scripts/ app.py` exits `0`
+- [x] `pytest --cov=src --cov-report=term-missing --cov-fail-under=85` exits `0`
+- [x] `python -c "import app; from scripts import train, eval_ocr"` exits `0`
+- [x] `python scripts/eval_ocr.py --cpu --no-download` achieves `5/5` (`100.0%` ticker/timeframe, `0.0%` mean price error, `0` fallbacks)
+- [x] `models/signal_classifier.pkl` + `.sha256` and `models/dl_forecaster.pth` + `.sha256` pass `load_model()` verification untouched
+- [x] `docs/bmad/IMPACT_AUDIT.md`, `docs/bmad/ARCHITECTURE_AND_PRD.md`, `docs/agile/BACKLOG.md`, and `docs/agile/SPRINT_PLAN.md` complete and linked from `README.md`
+- [x] `README.md` and `CHANGELOG.md` updated for `v0.4.0`

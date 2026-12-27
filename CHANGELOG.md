@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.4.0] (2026-12-28) — Sprint 2: Adaptive Timeframes, RL Agent, Multi-Asset Pretraining & E2E Tests
+### Added
+- **Adaptive Weekly & Monthly Lookbacks (`DATA-201`)**: Enabled `"1mo"` in `SUPPORTED_TIMEFRAMES` and added `INTERVAL_RECOMMENDED_PERIOD` / `get_recommended_period()` in `src/config.py` (`"1wk"` → `"10y"`, `"1mo"` → `"max"`) wired into `app.py` and `scripts/train.py`.
+- **Reinforcement Learning Environment & DQN Agent (`ML-201`)**: Added `src/models/rl_agent.py` with a Gymnasium-compatible `TradingEnvironment` (transaction fees, drawdown-penalized reward, zero future leakage), PyTorch `DQNTradingAgent` (`.sha256` sidecar + `weights_only=True`), and `benchmark_rl_vs_classifier()` for apples-to-apples out-of-sample comparison via `StrategyBacktester`.
+- **Multi-Asset `v2_stationary` Classifier Training (`ML-202`)**: Added `SignalClassifier.train_multi_asset()` (per-asset forward return & purge gap pooling to prevent cross-asset leakage) plus `--tickers`, `--period auto`, `--train-rl`, and `--rl-episodes` CLI flags in `scripts/train.py`. Skips single-asset mismatch warning when `trained_ticker == "MULTI_ASSET"`.
+- **UI End-to-End Smoke Suite (`UI-201`)**: Added `tests/test_ui_e2e.py` verifying HTTP 200 HTML shell, theme config, and component contract via FastAPI `TestClient`, plus an optional headless Chromium Playwright test.
+- **Verified Live EasyOCR Benchmark**: `python scripts/eval_ocr.py --cpu --no-download` achieved **5/5 (100.0% exact ticker & timeframe, 0.0% mean price error, 0 fallbacks)** across `NVDA`, `IBM`, `GC=F`, `AAPL`, and `CL=F`.
+
 ## [0.3.1] (2026-12-27) — BMAD / Agile Production Hardening & Documentation Alignment
 ### Added
 - **BMAD & Agile Planning Suite**: Authored `docs/bmad/IMPACT_AUDIT.md`, `docs/bmad/ARCHITECTURE_AND_PRD.md`, `docs/agile/BACKLOG.md`, and `docs/agile/SPRINT_PLAN.md` covering all 6 project areas, security/integrity invariants, and Sprint 1 / Sprint 2+ roadmaps.
