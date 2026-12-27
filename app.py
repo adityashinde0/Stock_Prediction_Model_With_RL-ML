@@ -6,9 +6,11 @@ signal classification, 14-step trajectory forecasting, ensemble consensus checks
 and honest out-of-sample backtesting with equity curve visualization.
 """
 
+import html
 import json
 import logging
 import os
+import threading
 from typing import Any, List, Optional, Tuple
 
 import gradio as gr
@@ -29,7 +31,6 @@ except ImportError:
                 return args[0]
             return decorator
 
-from src.backtester.accuracy import AccuracyEvaluator
 from src.backtester.metrics import StrategyBacktester
 from src.config import (
     ASSETS_DIR,
@@ -47,6 +48,7 @@ from src.models.consensus import evaluate_consensus
 from src.models.forecaster import PriceTrajectoryForecaster
 from src.models.signal_classifier import SignalClassifier
 from src.ui.charts import (
+    _empty_chart_figure,
     calculate_risk_metrics,
     create_equity_curve_chart,
     create_plotly_forecast_chart,
@@ -67,6 +69,8 @@ logger = logging.getLogger("AppOrchestrator")
 
 # Lightweight instances created at startup; EasyOCR weights load lazily on first image upload
 _ocr_engine: Optional[ChartOCREngine] = None
+_ocr_lock = threading.Lock()
+_model_lock = threading.Lock()
 classifier = SignalClassifier(feature_schema=FEATURE_SCHEMA_VERSION)
 forecaster = PriceTrajectoryForecaster(
     forecast_horizon=14,
@@ -79,7 +83,9 @@ def get_ocr_engine() -> ChartOCREngine:
     """Lazy-initializes EasyOCR only when an uploaded chart image actually requires OCR."""
     global _ocr_engine
     if _ocr_engine is None:
-        _ocr_engine = ChartOCREngine(gpu=True, auto_init=True)
+        with _ocr_lock:
+            if _ocr_engine is None:
+                _ocr_engine = ChartOCREngine(gpu=True, auto_init=True)
     return _ocr_engine
 
 
@@ -124,10 +130,16 @@ def _run_gpu_ocr(image_input: Any) -> dict:
 
 @spaces.GPU(duration=60)
 def _run_gpu_inference(
-    processed_df: pd.DataFrame, interval: str
+    processed_df: pd.DataFrame,
+    interval: str,
+    active_classifier: Optional[SignalClassifier] = None,
+    active_forecaster: Optional[PriceTrajectoryForecaster] = None,
 ) -> Tuple[dict, dict]:
-    signal_res = classifier.predict_signal(processed_df)
-    trajectory_res = forecaster.forecast_trajectory(processed_df, interval=interval)
+    clf = active_classifier if active_classifier is not None else classifier
+    fc = active_forecaster if active_forecaster is not None else forecaster
+    with _model_lock:
+        signal_res = clf.predict_signal(processed_df)
+        trajectory_res = fc.forecast_trajectory(processed_df, interval=interval)
     return signal_res, trajectory_res
 
 
@@ -135,17 +147,20 @@ def _compute_oos_metrics(
     processed_df: pd.DataFrame,
     ticker: str,
     interval: str,
-) -> Tuple[dict, pd.DataFrame, Optional[float], Optional[dict]]:
+    active_classifier: Optional[SignalClassifier] = None,
+) -> Tuple[dict, pd.DataFrame, Optional[float]]:
     """
     Runs an honest out-of-sample evaluation on the last 20% chronological slice
     using **model-predicted signals** (never ground-truth oracle Target labels).
     """
+    clf = active_classifier if active_classifier is not None else classifier
     split_idx = int(len(processed_df) * 0.8)
     oos_df = processed_df.iloc[split_idx:].copy()
     if len(oos_df) < 10:
         oos_df = processed_df.copy()
 
-    oos_df["Signal"] = classifier.predict_series(oos_df)
+    with _model_lock:
+        oos_df["Signal"] = clf.predict_series(oos_df)
     kpis, curve_df = backtester.run_backtest(
         oos_df,
         signal_column="Signal",
@@ -165,30 +180,13 @@ def _compute_oos_metrics(
         bearish_hit = (sigs[active].isin([0, 1])) & (rets[active] < 0)
         hit_rate = round(float((bullish_hit | bearish_hit).mean()) * 100.0, 2)
 
-    forecast_eval: Optional[dict] = None
-    if len(oos_df) >= 15:
-        actual = oos_df["Adj Close"].iloc[1:].tolist()
-        naive_prev = oos_df["Adj Close"].iloc[:-1].tolist()
-        forecast_eval = AccuracyEvaluator.evaluate_forecast(actual, naive_prev)
-
-    return kpis, curve_df, hit_rate, forecast_eval
+    return kpis, curve_df, hit_rate
 
 
-def _empty_equity_fig(title: str = "No equity curve available") -> go.Figure:
-    return go.Figure().update_layout(
-        template="plotly_white",
-        title=dict(
-            text=title,
-            font=dict(family="Newsreader, Georgia, serif", size=16, color="#34524a"),
-            x=0.5,
-            xanchor="center",
-        ),
-        plot_bgcolor="#fbfdfb",
-        paper_bgcolor="#fbfdfb",
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False),
-        height=320,
-    )
+def _empty_equity_fig(
+    title: str = "No equity curve available", height: int = 320
+) -> go.Figure:
+    return _empty_chart_figure(title, height=height)
 
 
 def analyze_chart_pipeline(
@@ -248,6 +246,9 @@ def analyze_chart_pipeline(
         else detected_tf
     )
 
+    safe_ticker = html.escape(str(final_ticker))
+    safe_tf = html.escape(str(final_tf))
+
     # ── 2. Market Data & Feature Engineering ────────────────────────────
     progress(0.35, desc=f"Fetching {final_ticker} ({final_tf}) market data...")
     raw_df = MarketDataFetcher.fetch_data(
@@ -258,15 +259,18 @@ def analyze_chart_pipeline(
             f"Unable to retrieve market data for `{final_ticker}` (`{final_tf}`). "
             "Please check the ticker symbol or timeframe."
         )
-        empty_fig = _empty_equity_fig(f"No data for {final_ticker} ({final_tf})")
         return (
             "### ❌ ERROR: No Market Data",
             error_msg,
-            empty_fig,
+            _empty_chart_figure(f"No data for {final_ticker} ({final_tf})", height=520),
             error_msg,
-            _empty_equity_fig(),
+            _empty_chart_figure("No equity curve available", height=320),
             error_msg,
-            "",
+            _format_banner(
+                "warn",
+                f"⚠️ <b>No Market Data</b> — Unable to retrieve market data for "
+                f"<code>{safe_ticker}</code> (<code>{safe_tf}</code>).",
+            ),
         )
 
     progress(0.55, desc="Computing technical indicators (v1 + v2 stationary)...")
@@ -278,15 +282,19 @@ def analyze_chart_pipeline(
             f"Insufficient historical bars for `{final_ticker}` (`{final_tf}`): "
             f"fetched **{len(raw_df)}** rows, but EMA200 requires at least **200** bars."
         )
-        empty_fig = _empty_equity_fig("Insufficient data for EMA200 warm-up")
         return (
             "### ⚠️ INSUFFICIENT DATA",
             error_msg,
-            empty_fig,
+            _empty_chart_figure("Insufficient data for EMA200 warm-up", height=520),
             error_msg,
-            _empty_equity_fig(),
+            _empty_chart_figure("No equity curve available", height=320),
             error_msg,
-            _format_banner("warn", f"⚠️ {error_msg}"),
+            _format_banner(
+                "warn",
+                f"⚠️ Insufficient historical bars for <code>{safe_ticker}</code> "
+                f"(<code>{safe_tf}</code>): fetched <b>{len(raw_df)}</b> rows, "
+                "but EMA200 requires at least <b>200</b> bars.",
+            ),
         )
 
     # ── 3. Sanity Check: OCR Price vs Live Market Price ─────────────────
@@ -295,31 +303,41 @@ def analyze_chart_pipeline(
     banner_kind = "info"
 
     if ocr_price is not None and ocr_price > 0:
-        price_diff_pct = abs(ocr_price - live_price) / live_price * 100
-        if price_diff_pct > 0.5:
+        if live_price <= 0:
             banner_kind = "warn"
             banner_messages.append(
-                f"⚠️ <b>Price Discrepancy Detected</b> — OCR read <code>{_format_price(ocr_price)}</code> "
-                f"but live market shows <code>{_format_price(live_price)}</code> "
-                f"(<b>{price_diff_pct:.2f}% difference</b>)."
+                f"⚠️ <b>Invalid Live Price</b> — Live market close is "
+                f"<code>{html.escape(_format_price(live_price))}</code>; "
+                f"skipping OCR price comparison (OCR read <code>{html.escape(_format_price(ocr_price))}</code>)."
             )
         else:
-            banner_kind = "ok"
-            banner_messages.append(
-                f"✅ <b>Price In Sync</b> — OCR <code>{_format_price(ocr_price)}</code> matches live market "
-                f"<code>{_format_price(live_price)}</code> within 0.5% tolerance."
-            )
+            price_diff_pct = abs(ocr_price - live_price) / live_price * 100
+            if price_diff_pct > 0.5:
+                banner_kind = "warn"
+                banner_messages.append(
+                    f"⚠️ <b>Price Discrepancy Detected</b> — OCR read "
+                    f"<code>{html.escape(_format_price(ocr_price))}</code> "
+                    f"but live market shows <code>{html.escape(_format_price(live_price))}</code> "
+                    f"(<b>{price_diff_pct:.2f}% difference</b>)."
+                )
+            else:
+                banner_kind = "ok"
+                banner_messages.append(
+                    f"✅ <b>Price In Sync</b> — OCR <code>{html.escape(_format_price(ocr_price))}</code> "
+                    f"matches live market <code>{html.escape(_format_price(live_price))}</code> within 0.5% tolerance."
+                )
     elif ocr_fallback_used and (not cleaned_ticker or cleaned_ticker == "AUTO-DETECT"):
         banner_kind = "warn"
         banner_messages.append(
             "⚠️ <b>OCR Fallback Active</b> — EasyOCR could not read the image header; "
-            f"using default <code>{final_ticker}</code> / <code>{final_tf}</code>."
+            f"using default <code>{safe_ticker}</code> / <code>{safe_tf}</code>."
         )
 
     # ── 4. ML / DL Inference ────────────────────────────────────────────
     has_classifier = classifier.model is not None or classifier.model_path.exists()
     has_forecaster = (
         forecaster.model is not None
+        or getattr(forecaster, "sklearn_model", None) is not None
         or forecaster.model_path.exists()
         or forecaster.sklearn_path.exists()
     )
@@ -329,54 +347,147 @@ def analyze_chart_pipeline(
             f"(`{final_tf}`): got **{len(processed_df)}** rows, but cold-start training "
             "requires at least **25** rows when no saved model exists on disk."
         )
-        banner_messages.append(f"⚠️ {error_msg}")
+        banner_messages.append(
+            f"⚠️ Insufficient historical bars after indicator warm-up for "
+            f"<code>{safe_ticker}</code> (<code>{safe_tf}</code>): got <b>{len(processed_df)}</b> rows, "
+            "but cold-start training requires at least <b>25</b> rows when no saved model exists on disk."
+        )
         return (
             "### ⚠️ INSUFFICIENT HISTORY",
             error_msg,
-            _empty_equity_fig("Insufficient history for cold-start training"),
+            _empty_chart_figure("Insufficient history for cold-start training", height=520),
             error_msg,
-            _empty_equity_fig(),
+            _empty_chart_figure("No equity curve available", height=320),
             error_msg,
             _format_banner("warn", " &nbsp;|&nbsp; ".join(banner_messages)),
         )
 
+    # Resolve per-request active models (in-memory global, fail-closed disk load, or request-local cold-start)
+    if classifier.model is not None:
+        active_classifier = classifier
+    elif classifier.model_path.exists():
+        with _model_lock:
+            if classifier.model is not None:
+                active_classifier = classifier
+            elif classifier.load_model():
+                active_classifier = classifier
+            else:
+                error_msg = (
+                    f"Checkpoint integrity verification or loading failed for `{classifier.model_path.name}`. "
+                    "Refusing to fall back to cold-start training."
+                )
+                banner_messages.append(
+                    f"❌ <b>Checkpoint Integrity Error</b> — Failed to verify or load "
+                    f"<code>{html.escape(classifier.model_path.name)}</code>."
+                )
+                return (
+                    "### ❌ CHECKPOINT INTEGRITY ERROR",
+                    error_msg,
+                    _empty_chart_figure("Checkpoint Integrity Error", height=520),
+                    error_msg,
+                    _empty_chart_figure("No equity curve available", height=320),
+                    error_msg,
+                    _format_banner("warn", " &nbsp;|&nbsp; ".join(banner_messages)),
+                )
+    else:
+        active_classifier = SignalClassifier(
+            model_path=classifier.model_path,
+            feature_schema=classifier.feature_schema,
+        )
+
+    if (
+        forecaster.model is not None
+        or getattr(forecaster, "sklearn_model", None) is not None
+    ):
+        active_forecaster = forecaster
+    elif forecaster.model_path.exists() or forecaster.sklearn_path.exists():
+        with _model_lock:
+            if (
+                forecaster.model is not None
+                or getattr(forecaster, "sklearn_model", None) is not None
+            ):
+                active_forecaster = forecaster
+            elif forecaster.load_model():
+                active_forecaster = forecaster
+            else:
+                failed_name = (
+                    forecaster.model_path.name
+                    if forecaster.model_path.exists()
+                    else forecaster.sklearn_path.name
+                )
+                error_msg = (
+                    f"Checkpoint integrity verification or loading failed for `{failed_name}`. "
+                    "Refusing to fall back to cold-start training."
+                )
+                banner_messages.append(
+                    f"❌ <b>Checkpoint Integrity Error</b> — Failed to verify or load "
+                    f"<code>{html.escape(failed_name)}</code>."
+                )
+                return (
+                    "### ❌ CHECKPOINT INTEGRITY ERROR",
+                    error_msg,
+                    _empty_chart_figure("Checkpoint Integrity Error", height=520),
+                    error_msg,
+                    _empty_chart_figure("No equity curve available", height=320),
+                    error_msg,
+                    _format_banner("warn", " &nbsp;|&nbsp; ".join(banner_messages)),
+                )
+    else:
+        active_forecaster = PriceTrajectoryForecaster(
+            forecast_horizon=forecaster.forecast_horizon,
+            model_path=forecaster.model_path,
+            feature_schema=forecaster.feature_schema,
+        )
+        active_forecaster.sklearn_path = forecaster.sklearn_path
+
     progress(0.72, desc="Running Signal Classifier & BiLSTM MC-Dropout forecast...")
     try:
-        signal_res, trajectory_res = _run_gpu_inference(processed_df, final_tf)
+        signal_res, trajectory_res = _run_gpu_inference(
+            processed_df,
+            final_tf,
+            active_classifier=active_classifier,
+            active_forecaster=active_forecaster,
+        )
     except Exception as exc:
         logger.exception("Model inference failed.")
         error_msg = f"Model inference failed: `{exc}`"
+        banner_messages.append(
+            f"❌ <b>Inference Error</b> — <code>{html.escape(str(exc))}</code>"
+        )
         return (
             "### ❌ INFERENCE ERROR",
             error_msg,
-            _empty_equity_fig("Inference Error"),
+            _empty_chart_figure("Inference Error", height=520),
             error_msg,
-            _empty_equity_fig(),
+            _empty_chart_figure("No equity curve available", height=320),
             error_msg,
-            "",
+            _format_banner("warn", " &nbsp;|&nbsp; ".join(banner_messages)),
         )
 
-    trained_ticker = classifier.metadata.get("trained_ticker")
+    trained_ticker = active_classifier.metadata.get("trained_ticker")
     if trained_ticker and trained_ticker not in ("UNKNOWN", final_ticker):
         banner_kind = "warn"
         banner_messages.append(
-            f"ℹ️ Global checkpoint was trained on <code>{trained_ticker}</code>; "
-            f"predictions on <code>{final_ticker}</code> may be less reliable."
+            f"ℹ️ Global checkpoint was trained on <code>{html.escape(str(trained_ticker))}</code>; "
+            f"predictions on <code>{safe_ticker}</code> may be less reliable."
         )
 
-    clf_schema = classifier.feature_schema
-    fc_schema = forecaster.feature_schema
+    clf_schema = active_classifier.feature_schema
+    fc_schema = active_forecaster.feature_schema
+    safe_clf_schema = html.escape(str(clf_schema))
+    safe_fc_schema = html.escape(str(fc_schema))
+    safe_default_schema = html.escape(str(FEATURE_SCHEMA_VERSION))
     if clf_schema != fc_schema:
         banner_kind = "warn"
         banner_messages.append(
-            f"⚠️ <b>Mixed Feature Schemas</b> — Classifier uses <code>{clf_schema}</code> "
-            f"while Forecaster uses <code>{fc_schema}</code>."
+            f"⚠️ <b>Mixed Feature Schemas</b> — Classifier uses <code>{safe_clf_schema}</code> "
+            f"while Forecaster uses <code>{safe_fc_schema}</code>."
         )
     elif clf_schema != FEATURE_SCHEMA_VERSION or fc_schema != FEATURE_SCHEMA_VERSION:
         banner_kind = "warn"
         banner_messages.append(
-            f"⚠️ <b>Legacy Feature Schema Active</b> — Running <code>{clf_schema}</code> "
-            f"checkpoint(s); retrain with <code>{FEATURE_SCHEMA_VERSION}</code> for scale-invariant features."
+            f"⚠️ <b>Legacy Feature Schema Active</b> — Running <code>{safe_clf_schema}</code> "
+            f"checkpoint(s); retrain with <code>{safe_default_schema}</code> for scale-invariant features."
         )
 
     sanity_banner = (
@@ -388,7 +499,12 @@ def analyze_chart_pipeline(
     # ── 5. Consensus & Honest Out-of-Sample Backtest ────────────────────
     consensus = evaluate_consensus(signal_res, trajectory_res)
     progress(0.88, desc="Running out-of-sample strategy backtest...")
-    kpis, curve_df, hit_rate, _ = _compute_oos_metrics(processed_df, final_ticker, final_tf)
+    kpis, curve_df, hit_rate = _compute_oos_metrics(
+        processed_df,
+        final_ticker,
+        final_tf,
+        active_classifier=active_classifier,
+    )
 
     # ── 6. Format UI Outputs ────────────────────────────────────────────
     probs = signal_res["class_probabilities"]
@@ -404,11 +520,16 @@ def analyze_chart_pipeline(
     )
 
     last_actual_price = float(trajectory_res["last_observed_price"])
+    clf_model_name = (
+        type(active_classifier.model).__name__
+        if active_classifier.model is not None
+        else "None"
+    )
     metadata_summary = (
         f"**Active Ticker:** `{final_ticker}` | **Timeframe:** `{final_tf.upper()}`\n\n"
         f"**Last Actual Price:** `{_format_price(last_actual_price)}`\n\n"
-        f"**Model Backend:** `{forecaster._backend.upper()}` (`±{unc_scale:.2f}σ`) | "
-        f"`{classifier.metadata.get('model_type', type(classifier.model).__name__)}`\n\n"
+        f"**Model Backend:** `{active_forecaster._backend.upper()}` (`±{unc_scale:.2f}σ`) | "
+        f"`{active_classifier.metadata.get('model_type', clf_model_name)}`\n\n"
         f"**Feature Schemas:** Classifier `{clf_schema}` | Forecaster `{fc_schema}`\n\n"
         f"**OCR Status:** *{ocr_status}*"
     )

@@ -296,3 +296,164 @@ def test_eval_ocr_evaluate_charts_and_cli_flags(tmp_path, capsys):
     )
     assert out_json.exists()
     assert '"accuracy_pct": 100.0' in capsys.readouterr().out
+
+
+def test_parse_timeframe_ignores_volume_tokens_and_preserves_bare_1m(ocr_engine_cpu):
+    """Volume tokens like 'Vol 1M' or '51.08M' must not trigger '1mo', while bare '1M' still does."""
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "Vol", "1M"])[0] == "1d"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "Volume:1M"])[0] == "1d"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "VOL=1.5M"])[0] == "1d"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "51.08M"])[0] == "1d"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "51.1M"])[0] == "1d"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1H", "100K"])[0] == "1h"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1D", "1,200M"])[0] == "1d"
+
+    # Bare '1M' and '1m' remain accurately distinguished
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1M", "210.50"])[0] == "1mo"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1m", "210.50"])[0] == "1m"
+    assert ocr_engine_cpu.parse_timeframe(["AAPL", "1M", "Vol", "51.08M"])[0] == "1mo"
+
+
+def test_parse_ticker_strips_futures_suffix_and_price_parses_c_colon_equals(ocr_engine_cpu):
+    """parse_ticker strips '=F' for futures fallback matching; parse_price accepts C: and C=."""
+    ticker_gc, conf_gc = ocr_engine_cpu.parse_ticker(["GC", "1D", "5077.94"])
+    assert ticker_gc == "GC=F"
+    assert conf_gc == 0.90
+
+    ticker_cl, conf_cl = ocr_engine_cpu.parse_ticker(["CL", "1D", "77.99"])
+    assert ticker_cl == "CL=F"
+    assert conf_cl == 0.90
+
+    assert ocr_engine_cpu.parse_price(["NVDA", "O:221.53", "C:218.11"]) == (218.11, 0.95)
+    assert ocr_engine_cpu.parse_price(["NVDA", "C: 218.11"]) == (218.11, 0.95)
+    assert ocr_engine_cpu.parse_price(["NVDA", "C=218.11"]) == (218.11, 0.95)
+    assert ocr_engine_cpu.parse_price(["NVDA", "C = 218.11"]) == (218.11, 0.95)
+    assert ocr_engine_cpu.parse_price(["NVDA", "C$218.11"]) == (218.11, 0.95)
+
+
+def test_preprocess_image_enforces_max_bytes_and_normalizes_dtypes(
+    ocr_engine_cpu, tmp_path, monkeypatch
+):
+    """Enforces MAX_IMAGE_BYTES on file/byte inputs and normalizes float/uint16 arrays to uint8."""
+    import cv2
+
+    import src.vision.ocr_engine as ocr_mod
+
+    monkeypatch.setattr(ocr_mod, "MAX_IMAGE_BYTES", 1024)
+    oversized_file = tmp_path / "huge.png"
+    oversized_file.write_bytes(b"x" * 2048)
+    with pytest.raises(ValueError, match="MAX_IMAGE_BYTES"):
+        ocr_engine_cpu.preprocess_image(oversized_file)
+
+    with pytest.raises(ValueError, match="MAX_IMAGE_BYTES"):
+        ocr_engine_cpu.preprocess_image(b"x" * 2048)
+
+    with pytest.raises(ValueError, match="empty"):
+        ocr_engine_cpu.preprocess_image(b"")
+
+    # Valid bytes payload decodes cleanly
+    sample_bgr = np.full((120, 200, 3), 200, dtype=np.uint8)
+    ok, encoded = cv2.imencode(".png", sample_bgr)
+    assert ok
+    assert len(encoded.tobytes()) <= 1024
+    decoded_full, decoded_crop = ocr_engine_cpu.preprocess_image(encoded.tobytes())
+    assert decoded_full.dtype == np.uint8
+    assert decoded_crop.shape[0] > 0
+
+    # Float [0..1] normalization
+    float_01 = np.zeros((100, 120, 3), dtype=np.float32)
+    float_01[:, :, 0] = 1.0  # R in RGB -> B=0, G=0, R=255 after RGB->BGR
+    float_01[:, :, 1] = 0.5
+    full_01, crop_01 = ocr_engine_cpu.preprocess_image(float_01, input_is_rgb=True)
+    assert full_01.dtype == np.uint8
+    assert crop_01[0, 0].tolist() == [0, 128, 255]
+
+    # Float [0..255] normalization
+    float_255 = np.full((100, 120, 3), 200.0, dtype=np.float64)
+    full_255, _ = ocr_engine_cpu.preprocess_image(float_255)
+    assert full_255.dtype == np.uint8
+    assert int(full_255[0, 0, 0]) == 200
+
+    # uint16 normalization
+    u16 = np.full((100, 120, 3), 65535, dtype=np.uint16)
+    full_u16, _ = ocr_engine_cpu.preprocess_image(u16)
+    assert full_u16.dtype == np.uint8
+    assert int(full_u16[0, 0, 0]) == 255
+
+
+def test_eval_ocr_summary_fields_and_min_accuracy_exit(tmp_path):
+    """evaluate_charts reports detailed summary metrics and --min-accuracy exits 1 on failure."""
+    import cv2
+
+    from scripts import eval_ocr
+
+    sample_dir = tmp_path / "charts"
+    sample_dir.mkdir()
+    blank = np.full((120, 400, 3), 240, dtype=np.uint8)
+    ok, buf = cv2.imencode(".png", blank)
+    assert ok
+    for name in ("a.png", "b.png", "c.png"):
+        (sample_dir / name).write_bytes(buf.tobytes())
+
+    expected = {
+        "a.png": {"ticker": "NVDA", "timeframe": "1d", "price": 200.0},
+        "b.png": {"ticker": "AAPL", "timeframe": "1h", "price": 100.0},
+        "c.png": {"ticker": "IBM", "timeframe": "1d", "price": 250.0},
+    }
+
+    class FakeEngine:
+        def __init__(self):
+            self._preds = iter(
+                [
+                    {
+                        "ticker": "NVDA",
+                        "timeframe": "1d",
+                        "observed_price": 201.0,  # 0.5% error -> within 1%
+                        "confidence_score": 0.95,
+                        "fallback_used": False,
+                        "raw_text": ["NVDA", "1D", "C201.0"],
+                    },
+                    {
+                        "ticker": "AAPL",
+                        "timeframe": "1d",  # wrong timeframe
+                        "observed_price": 105.0,  # 5.0% error -> outside 1%
+                        "confidence_score": 0.80,
+                        "fallback_used": False,
+                        "raw_text": ["AAPL", "1D", "C105.0"],
+                    },
+                    {
+                        "ticker": "BTC-USD",
+                        "timeframe": "1d",
+                        "observed_price": None,
+                        "confidence_score": 0.0,
+                        "fallback_used": True,
+                        "raw_text": [],
+                    },
+                ]
+            )
+
+        def extract_metadata(self, path, input_is_rgb=False):
+            _ = (path, input_is_rgb)
+            return next(self._preds)
+
+    report = eval_ocr.evaluate_charts(sample_dir, FakeEngine(), expected=expected)
+    assert report["evaluated"] == 3
+    assert report["exact_ticker_and_timeframe"] == 1
+    assert report["accuracy_pct"] == 33.3
+    assert report["fallback_count"] == 1
+    assert report["ticker_accuracy_pct"] == 66.7
+    assert report["timeframe_accuracy_pct"] == 66.7
+    assert report["price_within_1pct"] == 1
+    assert report["mean_price_error_pct"] == 2.75
+
+    with patch("scripts.eval_ocr.ChartOCREngine"), patch(
+        "scripts.eval_ocr.evaluate_charts", return_value=report
+    ), patch("sys.argv", ["eval_ocr.py", "--cpu", "--no-download", "--min-accuracy", "50.0"]):
+        with pytest.raises(SystemExit) as exc_info:
+            eval_ocr.main()
+        assert exc_info.value.code == 1
+
+    with patch("scripts.eval_ocr.ChartOCREngine"), patch(
+        "scripts.eval_ocr.evaluate_charts", return_value=report
+    ), patch("sys.argv", ["eval_ocr.py", "--cpu", "--no-download", "--min-accuracy", "30.0"]):
+        eval_ocr.main()

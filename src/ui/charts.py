@@ -2,6 +2,7 @@
 Institutional Plotly Charting & Signal-Aware Risk Level Helpers.
 """
 
+import html
 from typing import Any, Dict, List, Optional
 
 import numpy as np
@@ -121,21 +122,24 @@ def format_risk_card(metrics: Dict[str, Any]) -> str:
     )
 
 
-def _empty_chart_figure(title: str) -> go.Figure:
+def _empty_chart_figure(title: str, height: Optional[int] = None) -> go.Figure:
     """Returns a cohesive light sage-ivory empty Plotly figure."""
-    return go.Figure().update_layout(
-        template="plotly_white",
-        title=dict(
-            text=title,
+    layout_kwargs: Dict[str, Any] = {
+        "template": "plotly_white",
+        "title": dict(
+            text=html.escape(str(title)),
             font=dict(family="Newsreader, Georgia, serif", size=16, color="#34524a"),
             x=0.5,
             xanchor="center",
         ),
-        plot_bgcolor="#fbfdfb",
-        paper_bgcolor="#fbfdfb",
-        xaxis=dict(visible=False),
-        yaxis=dict(visible=False),
-    )
+        "plot_bgcolor": "#fbfdfb",
+        "paper_bgcolor": "#fbfdfb",
+        "xaxis": dict(visible=False),
+        "yaxis": dict(visible=False),
+    }
+    if height is not None:
+        layout_kwargs["height"] = height
+    return go.Figure().update_layout(**layout_kwargs)
 
 
 def create_plotly_forecast_chart(
@@ -417,12 +421,16 @@ def create_plotly_forecast_chart(
                 col=1,
             )
 
+    safe_ticker = html.escape(str(ticker))
+    safe_timeframe = html.escape(str(timeframe).upper())
+    safe_signal = html.escape(str(signal_label))
+
     fig.update_layout(
         title=dict(
             text=(
-                f"<b>{ticker}  ·  {timeframe.upper()}</b>"
+                f"<b>{safe_ticker}  ·  {safe_timeframe}</b>"
                 f"  <span style='color:{fc_line_color};font-size:12px;font-family:IBM Plex Mono,monospace;'>"
-                f"▶ {signal_label}</span>"
+                f"▶ {safe_signal}</span>"
             ),
             x=0.015,
             xanchor="left",
@@ -556,7 +564,8 @@ def create_equity_curve_chart(
         col=1,
     )
 
-    title_prefix = f"{ticker} · " if ticker else ""
+    safe_ticker = html.escape(str(ticker))
+    title_prefix = f"{safe_ticker} · " if ticker else ""
     fig.update_layout(
         title=dict(
             text=f"<b>{title_prefix}Out-of-Sample Equity Curve & Drawdown</b>",

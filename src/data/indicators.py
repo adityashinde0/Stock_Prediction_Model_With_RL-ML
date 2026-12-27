@@ -3,14 +3,15 @@ Technical Indicator Engineering Module
 Calculates Momentum, Trend, Volatility, Volume, and Seasonality features
 for ML/DL model feature vectors.
 
-Feature set (21 total):
-  Trend      : EMA7, EMA21, EMA50, EMA200
-  Momentum   : MACD_line, MACD_signal, MACD_diff, RSI
-  Volume     : OBV
-  Volatility : BBH, BBL, BB_width, RealizedVol, ATR_norm
-  Return     : Return, LogReturn
-  Regime     : DistEMA200
-  Seasonality: DayOfWeek_sin, DayOfWeek_cos, Month_sin, Month_cos
+Generates 28 engineered columns supporting both schema versions:
+  - v1_raw (21 features): EMA7, EMA21, EMA50, EMA200, MACD_line, MACD_signal,
+      MACD_diff, RSI, OBV, BBH, BBL, BB_width, RealizedVol, ATR_norm,
+      Return, LogReturn, DistEMA200, DayOfWeek_sin, DayOfWeek_cos,
+      Month_sin, Month_cos.
+  - v2_stationary (20 features): EMA7_21_ratio, EMA21_50_ratio, EMA50_200_ratio,
+      DistEMA200, MACD_line_norm, MACD_signal_norm, MACD_diff_norm, RSI,
+      OBV_zscore, BBH, BBL, BB_width, RealizedVol, ATR_norm, Return,
+      LogReturn, DayOfWeek_sin, DayOfWeek_cos, Month_sin, Month_cos.
 """
 
 import logging
@@ -40,21 +41,41 @@ class TechnicalIndicatorEngine:
         ticker: str = "",
     ) -> pd.DataFrame:
         """
-        Computes all 21 institutional quantitative features and returns a
-        cleaned DataFrame with warm-up NaN rows removed while **preserving**
+        Computes all 28 engineered quantitative columns (supporting both the
+        21-feature ``v1_raw`` and 20-feature ``v2_stationary`` schemas) and returns
+        a cleaned DataFrame with warm-up NaN rows removed while **preserving**
         the original DatetimeIndex (or integer index if no DatetimeIndex exists).
 
-        Returns an empty DataFrame if input has too few bars to compute indicators.
+        Raises ``ValueError`` if required OHLC columns (``High``, ``Low``, ``Close``)
+        are missing from a non-empty input DataFrame. Returns an empty DataFrame if
+        input is empty or has too few bars to compute indicators.
         """
-        if df is None or df.empty or len(df) < 50:
+        if df is None or df.empty:
+            logger.warning("DataFrame is empty — cannot calculate technical indicators.")
+            return pd.DataFrame()
+
+        required_ohlc = {"High", "Low", "Close"}
+        missing_ohlc = sorted(required_ohlc - set(df.columns))
+        if missing_ohlc:
+            raise ValueError(
+                f"Missing required OHLC column(s) for technical indicators: {missing_ohlc}"
+            )
+
+        if len(df) < 50:
             logger.warning(
-                f"DataFrame is too small ({0 if df is None else len(df)} rows) "
+                f"DataFrame is too small ({len(df)} rows) "
                 "to calculate technical indicators."
             )
             return pd.DataFrame()
 
         data = df.copy()
-        if "Adj Close" not in data.columns and "Close" in data.columns:
+        if not data.index.is_monotonic_increasing:
+            logger.warning(
+                "Input DataFrame index is not monotonically increasing; sorting ascending."
+            )
+            data = data.sort_index()
+
+        if "Adj Close" not in data.columns:
             data["Adj Close"] = data["Close"]
 
         try:

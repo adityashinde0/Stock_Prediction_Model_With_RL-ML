@@ -95,3 +95,42 @@ def test_indicator_handles_missing_volume_and_adj_close_columns(mock_ohlcv_dataf
     assert (processed["OBV"] == 0.0).all()
     assert (processed["OBV_zscore"] == 0.0).all()
     assert processed.isna().sum().sum() == 0
+
+
+def test_indicator_missing_ohlc_raises_value_error(mock_ohlcv_dataframe):
+    """Missing required High, Low, or Close columns raise a descriptive ValueError."""
+    import pytest
+
+    for missing_col in ("High", "Low", "Close"):
+        bad_df = mock_ohlcv_dataframe.drop(columns=[missing_col]).copy()
+        with pytest.raises(ValueError, match=missing_col):
+            TechnicalIndicatorEngine.add_all_indicators(bad_df)
+
+
+def test_indicator_sorts_unsorted_index_monotonically(mock_ohlcv_dataframe):
+    """Unsorted input frames are sorted ascending by index before indicator calculation."""
+    expected = TechnicalIndicatorEngine.add_all_indicators(
+        mock_ohlcv_dataframe, interval="1d", ticker="AAPL"
+    )
+    shuffled = mock_ohlcv_dataframe.sample(frac=1.0, random_state=7)
+    assert not shuffled.index.is_monotonic_increasing
+
+    actual = TechnicalIndicatorEngine.add_all_indicators(
+        shuffled, interval="1d", ticker="AAPL"
+    )
+    assert actual.index.is_monotonic_increasing
+    pd.testing.assert_frame_equal(actual, expected, check_freq=False)
+
+
+def test_indicator_generates_all_28_engineered_columns(mock_ohlcv_dataframe):
+    """Verifies all 28 engineered columns covering v1_raw and v2_stationary schemas."""
+    from src.config import STATIONARY_FEATURE_COLS
+
+    processed = TechnicalIndicatorEngine.add_all_indicators(
+        mock_ohlcv_dataframe, interval="1d", ticker="AAPL"
+    )
+    engineered = set(FEATURE_COLS) | set(STATIONARY_FEATURE_COLS)
+    assert len(engineered) == 28
+    for col in engineered:
+        assert col in processed.columns, f"Missing engineered column: {col}"
+    assert processed[sorted(engineered)].isna().sum().sum() == 0

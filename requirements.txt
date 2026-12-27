@@ -17,4 +17,4 @@ xgboost>=1.7.0
 plotly>=5.15.0
 
 # --- Web UI & Deployment ---
-gradio>=5.0.0
+gradio>=6.0.0

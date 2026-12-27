@@ -6,12 +6,9 @@ Falls back gracefully to a scikit-learn MultiOutputRegressor ensemble
 if PyTorch training fails or is unavailable on the host machine.
 """
 
-import hashlib
-import hmac
 import logging
 import pickle
 import random
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -26,6 +23,12 @@ from src.config import (
     MODELS_DIR,
     get_feature_cols,
 )
+from src.models._integrity import (
+    _SHA256_HEX_RE as _SHA256_HEX_RE,
+    sha256_sidecar_path,
+    verify_sha256_sidecar,
+    write_sha256_sidecar as _write_sha256_sidecar,
+)
 from src.models.bilstm_arch import TORCH_AVAILABLE, _BiLSTMAttentionForecaster
 
 if TORCH_AVAILABLE:
@@ -38,54 +41,13 @@ if TORCH_AVAILABLE:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("PriceForecaster")
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
 
 def _sha256_sidecar_path(artifact_path: Path) -> Path:
-    return artifact_path.with_name(f"{artifact_path.name}.sha256")
-
-
-def _write_sha256_sidecar(artifact_path: Path) -> Path:
-    digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest().lower()
-    sidecar_path = _sha256_sidecar_path(artifact_path)
-    sidecar_path.write_text(f"{digest}  {artifact_path.name}\n", encoding="utf-8")
-    return sidecar_path
+    return sha256_sidecar_path(artifact_path)
 
 
 def _verify_sha256_sidecar(artifact_path: Path) -> bool:
-    sidecar_path = _sha256_sidecar_path(artifact_path)
-    if not sidecar_path.exists():
-        logger.warning(
-            f"No SHA-256 sidecar found at {sidecar_path}; "
-            f"loading legacy/unverified checkpoint {artifact_path.name}."
-        )
-        return True
-
-    try:
-        content = sidecar_path.read_text(encoding="utf-8").strip()
-    except Exception as exc:
-        logger.error(f"Failed to read SHA-256 sidecar {sidecar_path}: {exc}")
-        return False
-
-    tokens = content.split()
-    if not tokens or not _SHA256_HEX_RE.match(tokens[0]):
-        logger.error(f"Malformed SHA-256 sidecar {sidecar_path}: expected 64-char hex digest.")
-        return False
-
-    expected_hex = tokens[0].lower()
-    try:
-        actual_hex = hashlib.sha256(artifact_path.read_bytes()).hexdigest().lower()
-    except Exception as exc:
-        logger.error(f"Failed to hash artifact {artifact_path}: {exc}")
-        return False
-
-    if not hmac.compare_digest(actual_hex, expected_hex):
-        logger.error(
-            f"SHA-256 mismatch for {artifact_path.name}: "
-            f"expected {expected_hex}, got {actual_hex}. Refusing to deserialize."
-        )
-        return False
-    return True
+    return verify_sha256_sidecar(artifact_path, log=logger)
 
 _INTERVAL_TO_TIMEDELTA = {
     "1m": pd.Timedelta(minutes=1),
@@ -250,6 +212,22 @@ class PriceTrajectoryForecaster:
             min_scale=self.SIGMA_SCALE,
         )
 
+    def _validate_features(self, df: pd.DataFrame, context: str) -> None:
+        """Validates presence and finiteness (no NaN/Inf) of `self.feature_cols`."""
+        missing = [c for c in self.feature_cols if c not in df.columns]
+        if missing:
+            raise ValueError(f"Missing required feature columns for {context}: {missing}")
+        try:
+            values = df[self.feature_cols].to_numpy(dtype=np.float64, copy=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Non-numeric values detected in feature columns for {context}: {exc}"
+            ) from exc
+        if not np.isfinite(values).all():
+            raise ValueError(
+                f"Non-finite (NaN or Inf) values detected in feature columns for {context}."
+            )
+
     def _train_dl_model(
         self,
         df: pd.DataFrame,
@@ -257,21 +235,26 @@ class PriceTrajectoryForecaster:
         interval: str = "1d",
         seed: int = 42,
     ) -> Dict[str, Any]:
-        """Trains BiLSTM+Attention chronologically with train-only scaler and conformal calibration."""
+        """Trains BiLSTM+Attention chronologically with purged train/val split and conformal calibration."""
         if not TORCH_AVAILABLE:
             raise RuntimeError("PyTorch not available.")
+        if df is None or df.empty:
+            raise ValueError("Cannot train PriceTrajectoryForecaster on an empty DataFrame.")
+
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
+
+        self._validate_features(df, context="_train_dl_model")
 
         _set_seed(seed)
         self._device = self._get_device()
         logger.info(f"Training DL Forecaster ({self.feature_schema}) on device: {self._device}")
 
         data, target_cols = self.create_multi_step_targets(df)
-        missing = [c for c in self.feature_cols if c not in data.columns]
-        if missing:
-            raise ValueError(f"Missing feature columns: {missing}")
-
         X_raw = data[self.feature_cols].values.astype(np.float32)
         y_raw = data[target_cols].values.astype(np.float32)
+        if not np.isfinite(y_raw).all():
+            raise ValueError("Non-finite target returns detected during _train_dl_model.")
 
         total_rows = len(X_raw)
         if total_rows < self.SEQ_LEN + 10:
@@ -281,13 +264,21 @@ class PriceTrajectoryForecaster:
             )
 
         split_row = max(self.SEQ_LEN + 1, int(total_rows * 0.8))
+        safe_train_end = (
+            split_row - self.forecast_horizon
+            if split_row > self.SEQ_LEN + self.forecast_horizon + 2
+            else split_row
+        )
 
         self.scaler = StandardScaler()
-        X_train_scaled = self.scaler.fit_transform(X_raw[:split_row])
-        X_val_context = self.scaler.transform(X_raw[max(0, split_row - self.SEQ_LEN) :])
-        y_val_context = y_raw[max(0, split_row - self.SEQ_LEN) :]
+        X_train_scaled = self.scaler.fit_transform(X_raw[:safe_train_end])
+        val_start = max(0, split_row - self.SEQ_LEN + 1)
+        X_val_context = self.scaler.transform(X_raw[val_start:])
+        y_val_context = y_raw[val_start:]
 
-        X_train, y_train = self._build_sequences(X_train_scaled, y_raw[:split_row], self.SEQ_LEN)
+        X_train, y_train = self._build_sequences(
+            X_train_scaled, y_raw[:safe_train_end], self.SEQ_LEN
+        )
         X_val, y_val = self._build_sequences(X_val_context, y_val_context, self.SEQ_LEN)
 
         if len(X_train) < 2 or len(X_val) < 1:
@@ -295,13 +286,22 @@ class PriceTrajectoryForecaster:
                 f"Insufficient train/val sequences (train={len(X_train)}, val={len(X_val)})."
             )
 
+        if len(X_val) >= 10:
+            val_mid = len(X_val) // 2
+            X_es, y_es = X_val[:val_mid], y_val[:val_mid]
+            X_cal, y_cal = X_val[val_mid:], y_val[val_mid:]
+        else:
+            X_es, y_es = X_val, y_val
+            X_cal, y_cal = X_val, y_val
+
         train_loader = DataLoader(
             TensorDataset(torch.from_numpy(X_train), torch.from_numpy(y_train)),
             batch_size=self.BATCH_SIZE,
             shuffle=True,
         )
-        X_val_t = torch.from_numpy(X_val).to(self._device)
-        y_val_t = torch.from_numpy(y_val).to(self._device)
+        X_es_t = torch.from_numpy(X_es).to(self._device)
+        y_es_t = torch.from_numpy(y_es).to(self._device)
+        X_cal_t = torch.from_numpy(X_cal).to(self._device)
 
         self._model_config = {
             "hidden_size": self.HIDDEN_SIZE,
@@ -337,7 +337,7 @@ class PriceTrajectoryForecaster:
 
             net.eval()
             with torch.no_grad():
-                val_loss = criterion(net(X_val_t), y_val_t).item()
+                val_loss = criterion(net(X_es_t), y_es_t).item()
 
             if val_loss < best_val_loss:
                 best_val_loss = val_loss
@@ -352,7 +352,7 @@ class PriceTrajectoryForecaster:
             net.load_state_dict(best_state)
         net.eval()
 
-        self._conformal_scale = self._calibrate_conformal_on_val(net, X_val_t, y_val)
+        self._conformal_scale = self._calibrate_conformal_on_val(net, X_cal_t, y_cal)
         self.model = net
         self._backend = "dl"
         self.metadata = {
@@ -408,6 +408,11 @@ class PriceTrajectoryForecaster:
         if df is None or df.empty:
             raise ValueError("Cannot train PriceTrajectoryForecaster on an empty DataFrame.")
 
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
+
+        self._validate_features(df, context="_train_sklearn_fallback")
+
         logger.info("Training sklearn MultiOutputRegressor fallback...")
         data, target_cols = self.create_multi_step_targets(df)
         if len(data) < 2:
@@ -420,10 +425,15 @@ class PriceTrajectoryForecaster:
         y = data[target_cols]
 
         split_idx = max(1, int(len(X) * 0.8))
+        safe_train_end = (
+            split_idx - self.forecast_horizon
+            if split_idx > self.forecast_horizon + 2
+            else split_idx
+        )
         sklearn_model = MultiOutputRegressor(
             RandomForestRegressor(n_estimators=100, max_depth=10, random_state=42, n_jobs=-1)
         )
-        sklearn_model.fit(X.iloc[:split_idx], y.iloc[:split_idx])
+        sklearn_model.fit(X.iloc[:safe_train_end], y.iloc[:safe_train_end])
         score = (
             float(sklearn_model.score(X.iloc[split_idx:], y.iloc[split_idx:]))
             if split_idx < len(X)
@@ -446,6 +456,7 @@ class PriceTrajectoryForecaster:
 
     def _predict_dl(self, df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         assert self.scaler is not None, "Scaler must be fitted before DL inference."
+        self._validate_features(df, context="_predict_dl")
         win = min(self.SEQ_LEN, len(df))
         X_scaled = self.scaler.transform(df[self.feature_cols].values[-win:].astype(np.float32))
         if win < self.SEQ_LEN:
@@ -456,6 +467,7 @@ class PriceTrajectoryForecaster:
         )
 
     def _predict_sklearn(self, latest_row: pd.DataFrame) -> np.ndarray:
+        self._validate_features(latest_row, context="_predict_sklearn")
         return self.model.predict(latest_row[self.feature_cols])[0]
 
     def create_multi_step_targets(self, df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
@@ -655,7 +667,12 @@ class PriceTrajectoryForecaster:
             mean_returns, upper_returns, lower_returns = self._predict_dl(df)
         else:
             mean_returns = self._predict_sklearn(latest_row)
-            recent_bb_width = float(latest_row["BB_width"].values[0]) / 100.0
+            raw_bb = (
+                float(latest_row["BB_width"].values[0])
+                if "BB_width" in latest_row.columns
+                else float("nan")
+            )
+            recent_bb_width = raw_bb / 100.0 if np.isfinite(raw_bb) and raw_bb >= 0 else 0.0
             volatility_scale = max(0.015, recent_bb_width * 0.5)
             upper_returns = np.array(
                 [r + volatility_scale * np.sqrt(i + 1) for i, r in enumerate(mean_returns)]

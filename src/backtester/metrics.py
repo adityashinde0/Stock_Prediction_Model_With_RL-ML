@@ -5,7 +5,7 @@ Max Drawdown, Win Rate, Profit Factor, Trade Count, and Cumulative Returns.
 """
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
@@ -22,8 +22,16 @@ class StrategyBacktester:
     """
 
     def __init__(self, initial_capital: float = INITIAL_CAPITAL, fee: float = TRANSACTION_FEE):
-        self.initial_capital = initial_capital
-        self.fee = fee
+        if not np.isfinite(initial_capital) or initial_capital <= 0:
+            raise ValueError(
+                f"initial_capital must be a finite positive number, got {initial_capital!r}."
+            )
+        if not np.isfinite(fee) or fee < 0:
+            raise ValueError(
+                f"fee must be a finite non-negative number, got {fee!r}."
+            )
+        self.initial_capital = float(initial_capital)
+        self.fee = float(fee)
 
     def run_backtest(
         self,
@@ -100,12 +108,23 @@ class StrategyBacktester:
             (data["Portfolio_Value"] - rolling_max) / rolling_max.replace(0, np.nan)
         ).fillna(0.0) * 100.0
 
+        open_position = position == 1
+        unrealized_trade_return_pct: Optional[float] = None
+        if open_position and portfolio_values:
+            unrealized_trade_return_pct = (
+                ((portfolio_values[-1] - entry_equity) / entry_equity) * 100.0
+                if entry_equity > 0
+                else 0.0
+            )
+
         metrics = self.calculate_metrics(
             data,
             trade_returns=trade_returns,
             interval=interval,
             ticker=ticker,
             risk_free_rate=risk_free_rate,
+            open_position=open_position,
+            unrealized_trade_return_pct=unrealized_trade_return_pct,
         )
         if return_curve:
             curve_cols = ["Adj Close", "Portfolio_Value", "Benchmark_Value", "Drawdown_Pct", "Strategy_Return"]
@@ -119,6 +138,8 @@ class StrategyBacktester:
         interval: str = "1d",
         ticker: str = "",
         risk_free_rate: float = 0.0,
+        open_position: bool = False,
+        unrealized_trade_return_pct: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Computes financial KPIs: Total Return, Benchmark Return, Sharpe Ratio,
@@ -176,6 +197,12 @@ class StrategyBacktester:
             "total_trades": total_trades,
             "win_rate_pct": round(win_rate, 2),
             "profit_factor": profit_factor,
+            "open_position": bool(open_position),
+            "unrealized_trade_return_pct": (
+                round(float(unrealized_trade_return_pct), 2)
+                if open_position and unrealized_trade_return_pct is not None
+                else None
+            ),
         }
 
 

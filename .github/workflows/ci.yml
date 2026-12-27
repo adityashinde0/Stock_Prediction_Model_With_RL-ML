@@ -6,9 +6,17 @@ on:
   pull_request:
     branches: [ "main" ]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-and-validate:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -44,6 +52,10 @@ jobs:
         run: |
           ruff check src/ tests/ scripts/ app.py
 
+      - name: Import Smoke Check
+        run: |
+          python -c "import app; from scripts import train, eval_ocr"
+
       - name: Execute Automated Unit & Integration Tests
         run: |
-          pytest --cov=src --cov-report=term-missing
+          pytest --cov=src --cov-report=term-missing --cov-fail-under=85

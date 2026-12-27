@@ -4,11 +4,8 @@ Trains a supervised ensemble classifier on technical indicator features to predi
 Outputs: Strong Sell (0), Sell (1), Neutral (2), Buy (3), Strong Buy (4) + Confidence Score.
 """
 
-import hashlib
-import hmac
 import logging
 import pickle
-import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -18,6 +15,12 @@ from sklearn.ensemble import RandomForestClassifier
 from sklearn.metrics import accuracy_score, classification_report
 
 from src.config import FEATURE_SCHEMA_V1, MODELS_DIR, SIGNAL_LABELS, get_feature_cols
+from src.models._integrity import (
+    _SHA256_HEX_RE as _SHA256_HEX_RE,
+    sha256_sidecar_path,
+    verify_sha256_sidecar,
+    write_sha256_sidecar as _write_sha256_sidecar,
+)
 
 # Adaptive Backend: Attempt to import XGBoost
 XGBOOST_AVAILABLE = False
@@ -31,54 +34,13 @@ except ImportError:
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("SignalClassifier")
 
-_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
-
 
 def _sha256_sidecar_path(artifact_path: Path) -> Path:
-    return artifact_path.with_name(f"{artifact_path.name}.sha256")
-
-
-def _write_sha256_sidecar(artifact_path: Path) -> Path:
-    digest = hashlib.sha256(artifact_path.read_bytes()).hexdigest().lower()
-    sidecar_path = _sha256_sidecar_path(artifact_path)
-    sidecar_path.write_text(f"{digest}  {artifact_path.name}\n", encoding="utf-8")
-    return sidecar_path
+    return sha256_sidecar_path(artifact_path)
 
 
 def _verify_sha256_sidecar(artifact_path: Path) -> bool:
-    sidecar_path = _sha256_sidecar_path(artifact_path)
-    if not sidecar_path.exists():
-        logger.warning(
-            f"No SHA-256 sidecar found at {sidecar_path}; "
-            f"loading legacy/unverified checkpoint {artifact_path.name}."
-        )
-        return True
-
-    try:
-        content = sidecar_path.read_text(encoding="utf-8").strip()
-    except Exception as exc:
-        logger.error(f"Failed to read SHA-256 sidecar {sidecar_path}: {exc}")
-        return False
-
-    tokens = content.split()
-    if not tokens or not _SHA256_HEX_RE.match(tokens[0]):
-        logger.error(f"Malformed SHA-256 sidecar {sidecar_path}: expected 64-char hex digest.")
-        return False
-
-    expected_hex = tokens[0].lower()
-    try:
-        actual_hex = hashlib.sha256(artifact_path.read_bytes()).hexdigest().lower()
-    except Exception as exc:
-        logger.error(f"Failed to hash artifact {artifact_path}: {exc}")
-        return False
-
-    if not hmac.compare_digest(actual_hex, expected_hex):
-        logger.error(
-            f"SHA-256 mismatch for {artifact_path.name}: "
-            f"expected {expected_hex}, got {actual_hex}. Refusing to deserialize."
-        )
-        return False
-    return True
+    return verify_sha256_sidecar(artifact_path, log=logger)
 
 
 class SignalClassifier:
@@ -162,6 +124,33 @@ class SignalClassifier:
                 aligned[SIGNAL_LABELS[cls_idx]] = round(float(prob) * 100.0, 2)
         return aligned
 
+    def _validate_features(
+        self,
+        df: pd.DataFrame,
+        context: str,
+        allow_nan: bool = False,
+    ) -> None:
+        """Validates presence and finiteness of `self.feature_cols`."""
+        missing_cols = [c for c in self.feature_cols if c not in df.columns]
+        if missing_cols:
+            raise ValueError(f"Missing required feature columns: {missing_cols}")
+        try:
+            values = df[self.feature_cols].to_numpy(dtype=np.float64, copy=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"Non-numeric values detected in feature columns for {context}: {exc}"
+            ) from exc
+        if allow_nan:
+            if np.isinf(values).any():
+                raise ValueError(
+                    f"Non-finite (±inf) values detected in feature columns for {context}."
+                )
+        else:
+            if not np.isfinite(values).all():
+                raise ValueError(
+                    f"Non-finite (NaN or Inf) values detected in feature columns for {context}."
+                )
+
     def train(
         self,
         df: pd.DataFrame,
@@ -179,17 +168,21 @@ class SignalClassifier:
         if df is None or df.empty:
             raise ValueError("Cannot train SignalClassifier on an empty DataFrame.")
 
-        missing_cols = [c for c in self.feature_cols if c not in df.columns]
-        if missing_cols:
-            raise ValueError(f"Missing required feature columns: {missing_cols}")
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
 
-        # Compute forward returns first, drop trailing NaNs while preserving index
+        self._validate_features(df, context="SignalClassifier.train", allow_nan=True)
+
+        # Compute forward returns first, drop trailing/warm-up NaNs while preserving index
         raw = df.copy()
         raw["Forward_Return"] = raw["Adj Close"].shift(-forward_periods) / raw["Adj Close"] - 1.0
         raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
 
         if len(raw) < 20:
             raise ValueError(f"Too few labeled rows ({len(raw)}) to train SignalClassifier.")
+
+        if not np.isfinite(raw["Forward_Return"].to_numpy(dtype=np.float64, copy=False)).all():
+            raise ValueError("Non-finite forward returns detected in SignalClassifier.train.")
 
         # Chronological 80/20 split BEFORE computing quantile thresholds,
         # reserving a forward_periods purge gap so training labels never peek into test_df.
@@ -250,7 +243,7 @@ class SignalClassifier:
                 n_estimators=150,
                 max_depth=8,
                 random_state=42,
-                n_jobs=-1,
+                n_jobs=1,
             )
 
         self.model.fit(X_train, y_train_fit)
@@ -342,6 +335,8 @@ class SignalClassifier:
                 logger.warning("No model loaded. Automatically training in-memory on provided data...")
                 self.train(df, save=False)
 
+        self._validate_features(df, context="SignalClassifier.predict_series", allow_nan=False)
+
         raw_preds = self.model.predict(df[self.feature_cols])
         decoded = [self._decode_class(int(p)) for p in raw_preds]
         return pd.Series(decoded, index=df.index, name="Signal")
@@ -357,6 +352,8 @@ class SignalClassifier:
             if not self.load_model():
                 logger.warning("No model loaded. Automatically training in-memory on provided data...")
                 self.train(df, save=False)
+
+        self._validate_features(df, context="SignalClassifier.predict_signal", allow_nan=False)
 
         latest_features = df[self.feature_cols].iloc[[-1]]
 

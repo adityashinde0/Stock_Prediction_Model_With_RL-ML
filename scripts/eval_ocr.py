@@ -41,6 +41,11 @@ def evaluate_charts(
     """Runs OCR extraction over expected sample charts and scores accuracy."""
     results: List[Dict[str, Any]] = []
     exact_ticker_tf = 0
+    ticker_matches = 0
+    timeframe_matches = 0
+    fallback_count = 0
+    price_within_1pct = 0
+    price_errors: List[float] = []
     evaluated = 0
 
     for filename, truth in expected.items():
@@ -51,8 +56,16 @@ def evaluate_charts(
 
         evaluated += 1
         pred = engine.extract_metadata(path, input_is_rgb=False)
+        fallback_used = bool(pred.get("fallback_used"))
+        if fallback_used:
+            fallback_count += 1
+
         ticker_ok = pred["ticker"] == truth["ticker"]
         tf_ok = pred["timeframe"] == truth["timeframe"]
+        if ticker_ok:
+            ticker_matches += 1
+        if tf_ok:
+            timeframe_matches += 1
         if ticker_ok and tf_ok:
             exact_ticker_tf += 1
 
@@ -61,11 +74,14 @@ def evaluate_charts(
             price_err_pct = round(
                 abs(pred["observed_price"] - truth["price"]) / truth["price"] * 100.0, 2
             )
+            price_errors.append(price_err_pct)
+            if price_err_pct <= 1.0:
+                price_within_1pct += 1
 
         results.append(
             {
                 "file": filename,
-                "status": "fallback" if pred.get("fallback_used") else "ok",
+                "status": "fallback" if fallback_used else "ok",
                 "expected": truth,
                 "predicted": {
                     "ticker": pred["ticker"],
@@ -81,10 +97,20 @@ def evaluate_charts(
         )
 
     accuracy = round((exact_ticker_tf / evaluated * 100.0), 1) if evaluated else 0.0
+    ticker_accuracy = round((ticker_matches / evaluated * 100.0), 1) if evaluated else 0.0
+    timeframe_accuracy = round((timeframe_matches / evaluated * 100.0), 1) if evaluated else 0.0
+    mean_price_error = (
+        round(sum(price_errors) / len(price_errors), 2) if price_errors else None
+    )
     return {
         "evaluated": evaluated,
         "exact_ticker_and_timeframe": exact_ticker_tf,
         "accuracy_pct": accuracy,
+        "fallback_count": fallback_count,
+        "ticker_accuracy_pct": ticker_accuracy,
+        "timeframe_accuracy_pct": timeframe_accuracy,
+        "price_within_1pct": price_within_1pct,
+        "mean_price_error_pct": mean_price_error,
         "results": results,
     }
 
@@ -105,6 +131,12 @@ def main() -> None:
         help="Disable EasyOCR model downloads (use local cached weights only).",
     )
     parser.add_argument("--output", type=Path, default=None, help="Optional JSON output path.")
+    parser.add_argument(
+        "--min-accuracy",
+        type=float,
+        default=None,
+        help="Optional minimum required accuracy_pct; exits with code 1 if below threshold.",
+    )
     args = parser.parse_args()
 
     engine = ChartOCREngine(
@@ -118,6 +150,12 @@ def main() -> None:
     if args.output:
         args.output.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
+
+    if args.min_accuracy is not None and report["accuracy_pct"] < args.min_accuracy:
+        logger.error(
+            f"OCR accuracy {report['accuracy_pct']}% is below --min-accuracy {args.min_accuracy}%."
+        )
+        sys.exit(1)
 
 
 if __name__ == "__main__":

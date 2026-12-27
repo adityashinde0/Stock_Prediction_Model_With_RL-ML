@@ -59,3 +59,23 @@ def test_walk_forward_rejects_invalid_splits_and_tiny_frames(mock_ohlcv_datafram
     # Fold size < 10 guard when n_splits is large relative to rows (195 rows -> fold_size=9)
     with pytest.raises(ValueError, match="Each test fold"):
         WalkForwardValidator(n_splits=11, forward_periods=2).run(mock_ohlcv_dataframe.iloc[:195])
+
+
+def test_walk_forward_rejects_invalid_forward_periods_and_sorts_unsorted_df(mock_ohlcv_dataframe):
+    """forward_periods < 1 raises ValueError; unsorted DataFrames are sorted monotonically."""
+    for bad_fp in (0, -3):
+        with pytest.raises(ValueError, match="forward_periods"):
+            WalkForwardValidator(n_splits=2, forward_periods=bad_fp)
+
+    proc = TechnicalIndicatorEngine.add_all_indicators(
+        mock_ohlcv_dataframe, interval="1d", ticker="AAPL"
+    )
+    shuffled = proc.sample(frac=1.0, random_state=42)
+    assert not shuffled.index.is_monotonic_increasing
+
+    v1 = WalkForwardValidator(n_splits=3, feature_schema=FEATURE_SCHEMA_V2, forward_periods=5)
+    res_sorted = v1.run(proc, ticker="AAPL", interval="1d")
+    res_unsorted = v1.run(shuffled, ticker="AAPL", interval="1d")
+
+    assert res_unsorted["summary"] == res_sorted["summary"]
+    assert res_unsorted["folds"] == res_sorted["folds"]

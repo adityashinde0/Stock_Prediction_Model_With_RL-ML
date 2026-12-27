@@ -18,6 +18,18 @@ from src.config import DEFAULT_TICKER, DEFAULT_TIMEFRAME, FALLBACK_TICKERS
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("ChartOCREngine")
 
+MAX_IMAGE_BYTES = 25 * 1024 * 1024  # 25 MB safety limit for uploaded/file chart images
+
+_VOL_PREFIXED_RE = re.compile(
+    r"\bVOL(?:UME)?\s*[:=]?\s*\d+(?:,\d{3})*(?:\.\d+)?\s*[KMBT]?\b",
+    flags=re.IGNORECASE,
+)
+_VOL_DECIMAL_OR_COMMA_RE = re.compile(
+    r"\b(?:\d{1,3}(?:,\d{3})+|\d+\.\d+)\s*[KMBT]\b",
+    flags=re.IGNORECASE,
+)
+_VOL_NON_MONTH_UNIT_RE = re.compile(r"\b\d+\s*[KBT]\b", flags=re.IGNORECASE)
+
 EASYOCR_AVAILABLE = False
 try:
     import easyocr
@@ -142,9 +154,25 @@ class ChartOCREngine:
                 self.use_easyocr = False
                 self.reader = None
 
+    @staticmethod
+    def _normalize_image_uint8(img: np.ndarray) -> np.ndarray:
+        """Normalizes float ([0..1] or [0..255]) and uint16/non-uint8 arrays to uint8."""
+        if img.dtype == np.uint8:
+            return img
+        if np.issubdtype(img.dtype, np.floating):
+            finite = np.nan_to_num(img, nan=0.0, posinf=255.0, neginf=0.0)
+            if finite.size > 0 and float(finite.min()) >= 0.0 and float(finite.max()) <= 1.0:
+                return np.clip(np.rint(finite * 255.0), 0.0, 255.0).astype(np.uint8)
+            return np.clip(np.rint(finite), 0.0, 255.0).astype(np.uint8)
+        if img.dtype == np.uint16:
+            return (img >> 8).astype(np.uint8)
+        if img.dtype == np.bool_:
+            return img.astype(np.uint8) * 255
+        return np.clip(img, 0, 255).astype(np.uint8)
+
     def preprocess_image(
         self,
-        image_input: Union[str, Path, np.ndarray],
+        image_input: Union[str, Path, bytes, bytearray, np.ndarray],
         input_is_rgb: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """
@@ -155,25 +183,50 @@ class ChartOCREngine:
             path = Path(image_input)
             if not path.is_file():
                 raise FileNotFoundError(f"Could not load image at path: {path}")
+            file_size = path.stat().st_size
+            if file_size == 0:
+                raise ValueError(f"Image file is empty (0 bytes): {path}")
+            if file_size > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"Image file exceeds MAX_IMAGE_BYTES ({file_size} > {MAX_IMAGE_BYTES}): {path}"
+                )
             raw = path.read_bytes()
             if len(raw) == 0:
                 raise ValueError(f"Image file is empty (0 bytes): {path}")
+            if len(raw) > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"Image file exceeds MAX_IMAGE_BYTES ({len(raw)} > {MAX_IMAGE_BYTES}): {path}"
+                )
             img = cv2.imdecode(np.frombuffer(raw, dtype=np.uint8), cv2.IMREAD_COLOR)
             if img is None or img.size == 0:
                 raise ValueError(f"Could not decode image file: {path}")
+        elif isinstance(image_input, (bytes, bytearray)):
+            raw_bytes = bytes(image_input)
+            if len(raw_bytes) == 0:
+                raise ValueError("Image byte payload is empty (0 bytes).")
+            if len(raw_bytes) > MAX_IMAGE_BYTES:
+                raise ValueError(
+                    f"Image byte payload exceeds MAX_IMAGE_BYTES ({len(raw_bytes)} > {MAX_IMAGE_BYTES})."
+                )
+            img = cv2.imdecode(np.frombuffer(raw_bytes, dtype=np.uint8), cv2.IMREAD_COLOR)
+            if img is None or img.size == 0:
+                raise ValueError("Could not decode image byte payload.")
         elif isinstance(image_input, np.ndarray):
             img = image_input.copy()
             if img.size == 0 or img.ndim < 2:
                 raise ValueError(
                     "Invalid numpy array image: array is empty or has fewer than 2 dimensions."
                 )
+            img = self._normalize_image_uint8(img)
             if input_is_rgb and img.ndim == 3:
                 if img.shape[2] == 3:
                     img = cv2.cvtColor(img, cv2.COLOR_RGB2BGR)
                 elif img.shape[2] == 4:
                     img = cv2.cvtColor(img, cv2.COLOR_RGBA2BGR)
         else:
-            raise ValueError("Unsupported image input format. Use file path or numpy array.")
+            raise ValueError(
+                "Unsupported image input format. Use file path, bytes, or numpy array."
+            )
 
         height, width = img.shape[:2]
 
@@ -209,7 +262,12 @@ class ChartOCREngine:
 
         # 2. Known fallback tickers using strict word boundaries (avoids ETH in METHOD)
         for ticker in FALLBACK_TICKERS:
-            clean_t = ticker.replace("-USD", "").replace("=X", "").replace("^", "")
+            clean_t = (
+                ticker.replace("-USD", "")
+                .replace("=X", "")
+                .replace("=F", "")
+                .replace("^", "")
+            )
             if clean_t and re.search(rf"\b{re.escape(clean_t)}\b", combined_text):
                 return ticker, 0.90
 
@@ -229,17 +287,21 @@ class ChartOCREngine:
         """
         Extracts and normalizes chart timeframe/interval.
         Distinguishes lowercase '1m' (1 minute) from uppercase '1M' (1 month)
-        when casing is preserved in OCR tokens.
+        when casing is preserved in OCR tokens, while ignoring volume tokens
+        such as 'Vol 1M', '51.08M', or '100K'.
         """
         raw_combined = " ".join(text_list)
+        cleaned_raw = _VOL_PREFIXED_RE.sub(" ", raw_combined)
+        cleaned_raw = _VOL_DECIMAL_OR_COMMA_RE.sub(" ", cleaned_raw)
+        cleaned_raw = _VOL_NON_MONTH_UNIT_RE.sub(" ", cleaned_raw)
 
         # Case-sensitive check for minute vs month ambiguity
-        if re.search(r"\b1m\b", raw_combined):
+        if re.search(r"\b1m\b", cleaned_raw):
             return "1m", 0.90
-        if re.search(r"\b1M\b", raw_combined):
+        if re.search(r"\b1M\b", cleaned_raw):
             return "1mo", 0.90
 
-        combined_upper = raw_combined.upper()
+        combined_upper = cleaned_raw.upper()
 
         for key, val in self.timeframe_map.items():
             if key == "1M":
@@ -260,7 +322,7 @@ class ChartOCREngine:
         Extracts the asset price from TradingView header OCR tokens.
 
         Priority:
-          1. Attached OHLC Close value (e.g. 'C218.11', 'C5,077.940', 'C 233.03').
+          1. Attached OHLC Close value (e.g. 'C218.11', 'C:218.11', 'C=218.11', 'C$218.11').
           2. Decimal price candidates after removing dates, times, percentages, and volume values.
           3. Remaining positive numeric candidates (excluding bare years 2000-2035).
         """
@@ -268,7 +330,7 @@ class ChartOCREngine:
 
         # 1. Highest confidence: TradingView OHLC Close marker
         close_matches = re.findall(
-            r"(?<![A-Za-z])C\s*\$?\s*(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)",
+            r"(?<![A-Za-z])C\s*(?:[:=$]\s*)?(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)",
             combined_text,
         )
         if close_matches:

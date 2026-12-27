@@ -33,6 +33,8 @@ class WalkForwardValidator:
     ):
         if n_splits < 2:
             raise ValueError("n_splits must be at least 2.")
+        if forward_periods < 1:
+            raise ValueError("forward_periods must be at least 1.")
         self.n_splits = n_splits
         self.feature_schema = feature_schema
         self.forward_periods = forward_periods
@@ -55,6 +57,9 @@ class WalkForwardValidator:
                 f"Dataset too small ({0 if df is None else len(df)} rows) for "
                 f"{self.n_splits}-fold walk-forward validation."
             )
+
+        if not df.index.is_monotonic_increasing:
+            df = df.sort_index()
 
         n = len(df)
         min_train = max(30, int(n * 0.45))

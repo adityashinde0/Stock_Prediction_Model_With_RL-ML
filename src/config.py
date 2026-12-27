@@ -75,14 +75,14 @@ INTERVAL_BARS_PER_YEAR_CRYPTO: Dict[str, float] = {
 
 def is_crypto_ticker(ticker: str) -> bool:
     """Returns True for common 24/7 crypto tickers in yfinance format."""
-    upper = ticker.upper()
-    return upper.endswith(("-USD", "-USDT", "-USDC", "-BTC", "-ETH"))
+    upper = ticker.strip().upper()
+    return upper.endswith(("-USD", "-EUR", "-GBP", "-USDT", "-USDC", "-BTC", "-ETH"))
 
 
 def get_annualization_factor(interval: str = "1d", ticker: str = "") -> float:
     """Returns bars-per-year scaling factor appropriate for asset class and timeframe."""
     table = INTERVAL_BARS_PER_YEAR_CRYPTO if is_crypto_ticker(ticker) else INTERVAL_BARS_PER_YEAR_EQUITY
-    return table.get(interval, 252.0)
+    return table.get(interval.strip().lower(), 252.0)
 
 
 # Indicator Configuration

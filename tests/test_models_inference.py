@@ -441,3 +441,229 @@ def test_train_cli_end_to_end_and_json_sanitization(mock_ohlcv_dataframe, tmp_pa
     assert "trained_at" in report and "T" in report["trained_at"]
     assert report["feature_schema"] == FEATURE_SCHEMA_V2
     assert report["walk_forward"]["n_splits"] == 2
+
+
+def test_integrity_module_sidecar_verification(tmp_path, caplog):
+    """Direct tests for src/models/_integrity.py and backward-compatible module aliases."""
+    from src.models import forecaster as fc_mod
+    from src.models import signal_classifier as sc_mod
+    from src.models._integrity import (
+        sha256_sidecar_path,
+        verify_sha256_sidecar,
+        write_sha256_sidecar,
+    )
+
+    artifact = tmp_path / "model.bin"
+    artifact.write_bytes(b"deterministic-checkpoint-bytes")
+
+    # Aliases preserved on both model modules
+    assert fc_mod._sha256_sidecar_path(artifact) == sha256_sidecar_path(artifact)
+    assert sc_mod._sha256_sidecar_path(artifact) == sha256_sidecar_path(artifact)
+
+    # Missing sidecar warns and allows
+    caplog.clear()
+    with caplog.at_level("WARNING"):
+        assert verify_sha256_sidecar(artifact) is True
+    assert "No SHA-256 sidecar" in caplog.text
+
+    # Write valid sidecar -> verifies cleanly
+    sidecar = write_sha256_sidecar(artifact)
+    assert sidecar.exists()
+    assert verify_sha256_sidecar(artifact) is True
+
+    # Malformed sidecar -> fail closed
+    sidecar.write_text("bad-hex\n", encoding="utf-8")
+    assert verify_sha256_sidecar(artifact) is False
+
+    # Mismatched digest -> fail closed
+    sidecar.write_text(("a" * 64) + "  model.bin\n", encoding="utf-8")
+    assert verify_sha256_sidecar(artifact) is False
+
+    # Unreadable/missing artifact -> fail closed
+    write_sha256_sidecar(artifact)
+    artifact.unlink()
+    assert verify_sha256_sidecar(artifact) is False
+
+
+def test_forecaster_purged_train_val_split_and_conformal_decoupling(
+    engineered_data, tmp_path, monkeypatch
+):
+    """Verifies horizon purge gap on scaler/train split and halved val conformal calibration."""
+    from unittest.mock import patch
+
+    horizon = 14
+    # 1. Sklearn fallback purge gap: fit receives split_idx - horizon rows
+    fc_sk = PriceTrajectoryForecaster(forecast_horizon=horizon, model_path=tmp_path / "sk.pth")
+    data_targets, _ = fc_sk.create_multi_step_targets(engineered_data)
+    expected_split = max(1, int(len(data_targets) * 0.8))
+    expected_purged_end = expected_split - horizon
+
+    fit_lengths = []
+    orig_fit = fc_sk._train_sklearn_fallback
+
+    from sklearn.multioutput import MultiOutputRegressor
+
+    real_mor_fit = MultiOutputRegressor.fit
+
+    def spy_mor_fit(self_mor, X, y, **kwargs):
+        fit_lengths.append(len(X))
+        return real_mor_fit(self_mor, X, y, **kwargs)
+
+    with patch.object(MultiOutputRegressor, "fit", spy_mor_fit):
+        orig_fit(engineered_data, save=False)
+    assert fit_lengths == [expected_purged_end]
+
+    if not TORCH_AVAILABLE:
+        return
+
+    # 2. DL purge gap: poison rows inside [safe_train_end : split_row] and verify scaler ignores them
+    total_rows = len(data_targets)
+    split_row = max(fc_sk.SEQ_LEN + 1, int(total_rows * 0.8))
+    safe_train_end = split_row - horizon
+    assert safe_train_end > fc_sk.SEQ_LEN + 2
+
+    poisoned = engineered_data.copy()
+    poisoned.iloc[safe_train_end:split_row, poisoned.columns.get_loc("OBV")] = 1e15
+
+    fc_dl = PriceTrajectoryForecaster(forecast_horizon=horizon, model_path=tmp_path / "dl.pth")
+    fc_dl.MAX_EPOCHS = 2
+
+    cal_sizes = []
+    orig_cal = fc_dl._calibrate_conformal_on_val
+
+    def spy_cal(net, X_val_t, y_val):
+        cal_sizes.append(len(y_val))
+        return orig_cal(net, X_val_t, y_val)
+
+    monkeypatch.setattr(fc_dl, "_calibrate_conformal_on_val", spy_cal)
+    fc_dl.train(poisoned, save=False)
+
+    obv_idx = fc_dl.feature_cols.index("OBV")
+    assert np.isfinite(fc_dl.scaler.mean_[obv_idx])
+    assert abs(fc_dl.scaler.mean_[obv_idx]) < 1e12
+    assert fc_dl.metadata["n_train_sequences"] == safe_train_end - fc_dl.SEQ_LEN
+
+    # Val sequences start at val_start = split_row - SEQ_LEN + 1 -> total_rows - val_start - SEQ_LEN
+    val_start = split_row - fc_dl.SEQ_LEN + 1
+    expected_n_val = (total_rows - val_start) - fc_dl.SEQ_LEN
+    assert fc_dl.metadata["n_val_sequences"] == expected_n_val
+    assert expected_n_val >= 10
+    assert cal_sizes == [expected_n_val - (expected_n_val // 2)]
+
+
+def test_models_sort_unsorted_index_before_training(engineered_data, tmp_path):
+    """Unsorted DataFrames are sorted monotonically by index before train/val splitting."""
+    shuffled = engineered_data.sample(frac=1.0, random_state=17)
+    assert not shuffled.index.is_monotonic_increasing
+
+    clf_sorted = SignalClassifier(model_path=tmp_path / "cs.pkl")
+    clf_unsorted = SignalClassifier(model_path=tmp_path / "cu.pkl")
+    m_sorted = clf_sorted.train(engineered_data, save=False)
+    m_unsorted = clf_unsorted.train(shuffled, save=False)
+    assert m_unsorted["accuracy"] == m_sorted["accuracy"]
+
+    fc_sk_s = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "fs.pth")
+    fc_sk_u = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "fu.pth")
+    r_s = fc_sk_s._train_sklearn_fallback(engineered_data, save=False)
+    r_u = fc_sk_u._train_sklearn_fallback(shuffled, save=False)
+    assert r_u["r2_score"] == r_s["r2_score"]
+
+    if TORCH_AVAILABLE:
+        fc_dl_s = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "ds.pth")
+        fc_dl_u = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "du.pth")
+        fc_dl_s.MAX_EPOCHS = 2
+        fc_dl_u.MAX_EPOCHS = 2
+        dl_s = fc_dl_s._train_dl_model(engineered_data)
+        dl_u = fc_dl_u._train_dl_model(shuffled)
+        assert dl_u["best_val_loss"] == dl_s["best_val_loss"]
+
+
+def test_models_reject_missing_and_nonfinite_features(engineered_data, tmp_path):
+    """Training and inference reject missing feature columns, NaN, and ±inf with ValueError."""
+    clf = SignalClassifier(model_path=tmp_path / "clf.pkl")
+    clf.train(engineered_data, save=False)
+    col = clf.feature_cols[0]
+
+    # SignalClassifier.train() drops leading NaNs cleanly but rejects ±inf
+    leading_nan = engineered_data.copy()
+    leading_nan.iloc[:3, leading_nan.columns.get_loc(col)] = np.nan
+    clf_lead = SignalClassifier(model_path=tmp_path / "lead.pkl")
+    res_lead = clf_lead.train(leading_nan, save=False)
+    assert 0.0 <= res_lead["accuracy"] <= 1.0
+
+    for bad_val in (np.inf, -np.inf):
+        inf_df = engineered_data.copy()
+        inf_df.iloc[0, inf_df.columns.get_loc(col)] = bad_val
+        with pytest.raises(ValueError, match="Non-finite"):
+            clf.train(inf_df, save=False)
+
+    # SignalClassifier inference rejects missing cols, NaN, and ±inf
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        clf.predict_signal(engineered_data.drop(columns=[col]))
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        clf.predict_series(engineered_data.drop(columns=[col]))
+
+    for bad_val in (np.nan, np.inf, -np.inf):
+        bad_df = engineered_data.copy()
+        bad_df.iloc[-1, bad_df.columns.get_loc(col)] = bad_val
+        with pytest.raises(ValueError, match="Non-finite"):
+            clf.predict_signal(bad_df)
+        with pytest.raises(ValueError, match="Non-finite"):
+            clf.predict_series(bad_df)
+
+    # PriceTrajectoryForecaster sklearn training & inference validation
+    fc_sk = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "fc_sk.pth")
+    fc_sk._train_sklearn_fallback(engineered_data, save=False)
+
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        fc_sk._train_sklearn_fallback(engineered_data.drop(columns=[col]), save=False)
+    with pytest.raises(ValueError, match="Missing required feature columns"):
+        fc_sk._predict_sklearn(engineered_data.iloc[[-1]].drop(columns=[col]))
+
+    for bad_val in (np.nan, np.inf, -np.inf):
+        bad_df = engineered_data.copy()
+        bad_df.iloc[-1, bad_df.columns.get_loc(col)] = bad_val
+        with pytest.raises(ValueError, match="Non-finite"):
+            fc_sk._train_sklearn_fallback(bad_df, save=False)
+        with pytest.raises(ValueError, match="Non-finite"):
+            fc_sk._predict_sklearn(bad_df.iloc[[-1]])
+
+    # Guard NaN BB_width in sklearn trajectory uncertainty calculation
+    from unittest.mock import patch
+
+    nan_bb = engineered_data.copy()
+    nan_bb.iloc[-1, nan_bb.columns.get_loc("BB_width")] = np.nan
+    with patch.object(fc_sk, "_predict_sklearn", return_value=np.zeros(7)):
+        traj = fc_sk.forecast_trajectory(nan_bb, interval="1d")
+    assert all(np.isfinite(traj["upper_bounds"])) and all(np.isfinite(traj["lower_bounds"]))
+
+    if TORCH_AVAILABLE:
+        fc_dl = PriceTrajectoryForecaster(forecast_horizon=7, model_path=tmp_path / "fc_dl.pth")
+        fc_dl.MAX_EPOCHS = 2
+        fc_dl._train_dl_model(engineered_data)
+
+        with pytest.raises(ValueError, match="Missing required feature columns"):
+            fc_dl._train_dl_model(engineered_data.drop(columns=[col]))
+        with pytest.raises(ValueError, match="Missing required feature columns"):
+            fc_dl._predict_dl(engineered_data.drop(columns=[col]))
+
+        for bad_val in (np.nan, np.inf, -np.inf):
+            bad_df = engineered_data.copy()
+            bad_df.iloc[-1, bad_df.columns.get_loc(col)] = bad_val
+            with pytest.raises(ValueError, match="Non-finite"):
+                fc_dl._train_dl_model(bad_df)
+            with pytest.raises(ValueError, match="Non-finite"):
+                fc_dl._predict_dl(bad_df)
+
+
+def test_signal_classifier_random_forest_uses_n_jobs_1(engineered_data, tmp_path, monkeypatch):
+    """RandomForestClassifier fallback sets n_jobs=1 to avoid thread contention."""
+    from sklearn.ensemble import RandomForestClassifier
+
+    import src.models.signal_classifier as sc_mod
+
+    monkeypatch.setattr(sc_mod, "XGBOOST_AVAILABLE", False)
+    clf = SignalClassifier(model_path=tmp_path / "rf.pkl")
+    clf.train(engineered_data, save=False)
+    assert isinstance(clf.model, RandomForestClassifier)
+    assert clf.model.n_jobs == 1

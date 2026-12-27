@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.3.1] (2026-12-27) — BMAD / Agile Production Hardening & Documentation Alignment
+### Added
+- **BMAD & Agile Planning Suite**: Authored `docs/bmad/IMPACT_AUDIT.md`, `docs/bmad/ARCHITECTURE_AND_PRD.md`, `docs/agile/BACKLOG.md`, and `docs/agile/SPRINT_PLAN.md` covering all 6 project areas, security/integrity invariants, and Sprint 1 / Sprint 2+ roadmaps.
+- **Shared Checkpoint Integrity Helper (`src/models/_integrity.py`)**: Consolidated SHA-256 sidecar generation and constant-time verification across `SignalClassifier` and `PriceTrajectoryForecaster`.
+- **OCR Evaluation Metrics & Gate (`scripts/eval_ocr.py`)**: Added `fallback_count`, `ticker_accuracy_pct`, `timeframe_accuracy_pct`, `price_within_1pct`, `mean_price_error_pct`, and `--min-accuracy` CLI threshold gating.
+- **Open-Position Backtest Visibility (`src/backtester/metrics.py`)**: Added `open_position` and `unrealized_trade_return_pct` reporting plus `initial_capital > 0` and `fee >= 0` parameter guards.
+
+### Fixed & Hardened
+- **ML Leakage & Validation Guards**: Enforced `forecast_horizon` purge gaps and decoupled conformal calibration validation in `PriceTrajectoryForecaster`, monotonic `DatetimeIndex` sorting before train/CV splits, `np.isfinite` feature validation, and `RandomForestClassifier(..., n_jobs=1)`.
+- **Data Fetcher & Indicators**: Added `threading.RLock()` and bounded eviction (`128` entries) on `_DATA_CACHE`, ticker/duplicate-column validation, case-insensitive `resolve_period()`, and upfront OHLC + chronological sort validation in `TechnicalIndicatorEngine`.
+- **OCR Parsing & Image Bounds**: Disambiguated volume tokens (`Vol 1M`, `51.08M`) from `"1M"` monthly timeframe, added `=F` suffix stripping and `C:`/`C=` Close price matching, and enforced image byte-size (`25 MiB`) and dtype normalization bounds.
+- **Web App Security & Concurrency (`app.py`, `src/ui/charts.py`)**: Escaped dynamic strings with `html.escape()`, added `_ocr_lock` and `_model_lock`, isolated cold-start training per request, failed closed on corrupt `.sha256` checkpoints, and guarded `live_price <= 0`.
+- **Packaging, CI/CD & Documentation**: Aligned `gradio>=6.0.0`, added `[project] dependencies` in `pyproject.toml`, hardened `.github/workflows/ci.yml` (`permissions`, `concurrency`, `timeout-minutes`, `--cov-fail-under=85`), set `EASYOCR_MODULE_PATH` in `Dockerfile`, and aligned `README.md` with Gradio 6+, `v2_stationary` (20) / `v1_raw` (21) features, Light Sage-Ivory Botanical Editorial Theme, and CLI flags.
+
 ## v0.3.0 (2026-12-24) — BMAD / Six Hats / Agile Release
 ### Added
 - **Stationary Feature Schema (`v2_stationary`)**: Scale-invariant trend ratios (`EMA7_21_ratio`, `EMA21_50_ratio`, `EMA50_200_ratio`), price-normalized MACD, and rolling `OBV_zscore` (backward-compatible with `v1_raw` checkpoints).

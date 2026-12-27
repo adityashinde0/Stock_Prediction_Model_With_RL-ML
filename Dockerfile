@@ -7,14 +7,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     GRADIO_SERVER_NAME="0.0.0.0" \
     GRADIO_SERVER_PORT="7860" \
-    GRADIO_INBROWSER="0"
+    GRADIO_INBROWSER="0" \
+    EASYOCR_MODULE_PATH="/app/.easyocr"
 
 # Install Linux system dependencies required for OpenCV, EasyOCR, and OpenMP
 RUN apt-get update && apt-get install -y --no-install-recommends \
     libgl1 \
     libglib2.0-0 \
     libgomp1 \
-    build-essential \
     && rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
@@ -27,7 +27,8 @@ RUN pip install --no-cache-dir torch torchvision --index-url https://download.py
     pip install --no-cache-dir -r requirements.txt
 
 COPY --chown=appuser:appuser . .
-RUN mkdir -p /app/models /app/data/sample_charts && chown -R appuser:appuser /app/models /app/data
+RUN mkdir -p /app/models /app/data/sample_charts /app/.easyocr && \
+    chown -R appuser:appuser /app/models /app/data /app/.easyocr
 
 USER appuser
 

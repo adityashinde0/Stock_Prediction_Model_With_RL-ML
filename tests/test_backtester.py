@@ -96,3 +96,49 @@ def test_backtester_losing_trades_and_risk_free_rate():
         StrategyBacktester().run_backtest(pd.DataFrame({"Signal": [2, 2]}))
     with pytest.raises(ValueError, match="empty"):
         StrategyBacktester().calculate_metrics(pd.DataFrame())
+
+
+def test_backtester_validates_initial_capital_and_fee():
+    """StrategyBacktester rejects non-positive initial_capital and negative/non-finite fee."""
+    for bad_cap in (0, 0.0, -500.0, np.nan, np.inf):
+        with pytest.raises(ValueError, match="initial_capital"):
+            StrategyBacktester(initial_capital=bad_cap)
+    for bad_fee in (-0.001, np.nan, np.inf):
+        with pytest.raises(ValueError, match="fee"):
+            StrategyBacktester(initial_capital=1000.0, fee=bad_fee)
+
+    zero_fee = StrategyBacktester(initial_capital=1000.0, fee=0.0)
+    assert zero_fee.fee == 0.0
+
+
+def test_backtester_reports_open_position_and_unrealized_return():
+    """Open positions at simulation end populate open_position and unrealized_trade_return_pct."""
+    dates = pd.date_range("2025-01-01", periods=4, freq="D")
+    open_df = pd.DataFrame(
+        {
+            "Adj Close": [100.0, 105.0, 110.0, 120.0],
+            "Signal": [3, 2, 2, 2],
+        },
+        index=dates,
+    )
+    res_open = StrategyBacktester(initial_capital=10000.0, fee=0.001).run_backtest(
+        open_df, signal_column="Signal", interval="1d", ticker="AAPL"
+    )
+    assert res_open["total_trades"] == 0
+    assert res_open["win_rate_pct"] == 0.0
+    assert res_open["open_position"] is True
+    assert res_open["unrealized_trade_return_pct"] == pytest.approx(19.88, abs=0.01)
+
+    closed_df = pd.DataFrame(
+        {
+            "Adj Close": [100.0, 105.0, 110.0, 120.0],
+            "Signal": [3, 2, 2, 0],
+        },
+        index=dates,
+    )
+    res_closed = StrategyBacktester(initial_capital=10000.0, fee=0.001).run_backtest(
+        closed_df, signal_column="Signal", interval="1d", ticker="AAPL"
+    )
+    assert res_closed["total_trades"] == 1
+    assert res_closed["open_position"] is False
+    assert res_closed["unrealized_trade_return_pct"] is None
