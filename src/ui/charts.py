@@ -10,18 +10,53 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
+from src.ui.icons import svg_icon
+
 _INTRADAY_INTERVALS = {"1m", "2m", "5m", "15m", "30m", "60m", "90m", "1h"}
+
+CURRENCY_SYMBOLS: Dict[str, str] = {
+    "USD": "$",
+    "INR": "₹",
+    "JPY": "¥",
+    "CNY": "¥",
+    "CNH": "¥",
+    "EUR": "€",
+    "GBP": "£",
+    "HKD": "HK$",
+    "CAD": "CA$",
+    "AUD": "A$",
+    "SGD": "S$",
+    "CHF": "CHF ",
+    "KRW": "₩",
+    "TWD": "NT$",
+    "GBp": "p",
+}
 
 
 def _price_decimals(price: float) -> int:
-    """Returns 4 decimal places for sub-$10 / FX prices, 2 decimals otherwise."""
+    """Returns 4 decimal places for sub-10 / FX prices, 2 decimals otherwise."""
     return 4 if abs(float(price)) < 10.0 else 2
 
 
-def _format_price(price: float) -> str:
-    """Formats a price with 4 decimals when < $10.00, 2 decimals otherwise."""
-    decimals = _price_decimals(price)
-    return f"${float(price):,.{decimals}f}"
+def _currency_prefix_suffix(currency: str = "USD") -> tuple[str, str]:
+    """Returns (prefix, suffix) strings for formatting prices and Plotly hovertemplates."""
+    curr = str(currency or "USD").strip() or "USD"
+    if curr == "GBp":
+        return "", "p"
+    sym = CURRENCY_SYMBOLS.get(curr) or CURRENCY_SYMBOLS.get(curr.upper())
+    if sym:
+        return sym, ""
+    return f"{curr.upper()} ", ""
+
+
+def _format_price(price: float, currency: str = "USD") -> str:
+    """Formats a price with currency symbol and 4 decimals when < 10.00, 2 decimals otherwise."""
+    val = float(price)
+    decimals = _price_decimals(val)
+    sign = "-" if val < 0 else ""
+    abs_str = f"{abs(val):,.{decimals}f}"
+    prefix, suffix = _currency_prefix_suffix(currency)
+    return f"{sign}{prefix}{abs_str}{suffix}"
 
 
 def calculate_risk_metrics(
@@ -90,35 +125,41 @@ def calculate_risk_metrics(
     }
 
 
-def format_risk_card(metrics: Dict[str, Any]) -> str:
-    """Renders the signal-aware risk metrics as a clean Markdown card."""
+def format_risk_card(
+    metrics: Dict[str, Any],
+    currency: Optional[str] = None,
+) -> str:
+    """Renders the signal-aware risk metrics as a clean Markdown card with inline SVG icons."""
+    resolved_currency = str(currency or metrics.get("currency") or "USD").strip() or "USD"
     direction = metrics.get("direction", "LONG")
     rr_val = metrics["rr_ratio"]
     has_rr = isinstance(rr_val, (int, float)) and not np.isnan(rr_val)
     rr_display = f"{rr_val:.2f} : 1" if has_rr else "N/A"
-    rr_icon = "🟢" if has_rr and rr_val >= 1.5 else "🟡"
+    rr_icon = svg_icon("dot", tone="ok" if has_rr and rr_val >= 1.5 else "warn", size=12)
+    shield_icon = svg_icon("shield", tone="pine", size=18)
+    current_icon = svg_icon("target", tone="neutral", size=14)
 
     if direction == "SHORT":
-        title = "### 🛡️ Risk Management Levels *(Short Setup)*"
-        sl_label = "🔴 **Stop-Loss (Above)**"
-        tp_label = "🟩 **Take-Profit (Below)**"
+        title = f"### {shield_icon}Risk Management Levels *(Short Setup)*"
+        sl_label = f'{svg_icon("arrow-up-circle", tone="error", size=14)}**Stop-Loss (Above)**'
+        tp_label = f'{svg_icon("arrow-down-circle", tone="ok", size=14)}**Take-Profit (Below)**'
     elif direction == "NEUTRAL":
-        title = "### 🛡️ Risk Management Levels *(Neutral Watch Range)*"
-        sl_label = "🟡 **Support Watch**"
-        tp_label = "🟡 **Resistance Watch**"
+        title = f"### {shield_icon}Risk Management Levels *(Neutral Watch Range)*"
+        sl_label = f'{svg_icon("dot", tone="warn", size=12)}**Support Watch**'
+        tp_label = f'{svg_icon("dot", tone="warn", size=12)}**Resistance Watch**'
     else:
-        title = "### 🛡️ Risk Management Levels *(Long Setup)*"
-        sl_label = "🔴 **Stop-Loss (SL)**"
-        tp_label = "🟩 **Take-Profit (TP)**"
+        title = f"### {shield_icon}Risk Management Levels *(Long Setup)*"
+        sl_label = f'{svg_icon("arrow-down-circle", tone="error", size=14)}**Stop-Loss (SL)**'
+        tp_label = f'{svg_icon("arrow-up-circle", tone="ok", size=14)}**Take-Profit (TP)**'
 
     return (
         f"{title}\n"
         f"| Metric | Value |\n"
         f"|---|---|\n"
-        f"| 📍 **Current Price** | `{_format_price(metrics['current'])}` |\n"
-        f"| {sl_label} | `{_format_price(metrics['stop_loss'])}` |\n"
-        f"| {tp_label} | `{_format_price(metrics['take_profit'])}` |\n"
-        f"| {rr_icon} **Risk : Reward** | `{rr_display}` |"
+        f"| {current_icon}**Current Price** | `{_format_price(metrics['current'], currency=resolved_currency)}` |\n"
+        f"| {sl_label} | `{_format_price(metrics['stop_loss'], currency=resolved_currency)}` |\n"
+        f"| {tp_label} | `{_format_price(metrics['take_profit'], currency=resolved_currency)}` |\n"
+        f"| {rr_icon}**Risk : Reward** | `{rr_display}` |"
     )
 
 
@@ -151,6 +192,7 @@ def create_plotly_forecast_chart(
     raw_df: Optional[pd.DataFrame] = None,
     overlay_choices: Optional[List[str]] = None,
     risk_metrics: Optional[Dict[str, Any]] = None,
+    currency: Optional[str] = None,
 ) -> go.Figure:
     """
     Institutional 3-subplot Plotly chart:
@@ -219,6 +261,14 @@ def create_plotly_forecast_chart(
     )
 
     last_close = trajectory["last_observed_price"]
+    resolved_currency = str(
+        currency
+        or trajectory.get("currency")
+        or (raw_df.attrs.get("currency") if raw_df is not None else None)
+        or (processed_df.attrs.get("currency") if processed_df is not None else None)
+        or "USD"
+    ).strip() or "USD"
+    curr_prefix, curr_suffix = _currency_prefix_suffix(resolved_currency)
     price_fmt = ",.4f" if _price_decimals(last_close) == 4 else ",.2f"
     unc_scale = float(trajectory.get("uncertainty_scale", 1.5))
     cone_dates = [last_hist_date] + f_df["date"].tolist()
@@ -287,7 +337,7 @@ def create_plotly_forecast_chart(
             line=dict(width=0),
             fill="tonexty",
             fillcolor=fan_fill_color,
-            hovertemplate=f"Upper: %{{y:{price_fmt}}}<extra></extra>",
+            hovertemplate=f"Upper: {curr_prefix}%{{y:{price_fmt}}}{curr_suffix}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -300,7 +350,7 @@ def create_plotly_forecast_chart(
             name="14-Period Forecast",
             line=dict(color=fc_line_color, width=2.2, dash="dot"),
             marker=dict(size=5, color=fc_line_color, symbol="circle"),
-            hovertemplate=f"%{{x|{date_fmt}}}<br>Forecast: %{{y:{price_fmt}}}<extra></extra>",
+            hovertemplate=f"%{{x|{date_fmt}}}<br>Forecast: {curr_prefix}%{{y:{price_fmt}}}{curr_suffix}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -403,9 +453,21 @@ def create_plotly_forecast_chart(
         sl_lbl = "Support" if direction == "NEUTRAL" else "SL"
 
         price_annotations = [
-            (current_price, "rgba(52, 82, 74, 0.72)", f"● {_format_price(current_price)}  Current"),
-            (tp_price, "rgba(15, 138, 101, 0.92)", f"▲ {_format_price(tp_price)}  {tp_lbl}"),
-            (sl_price, "rgba(200, 62, 77, 0.92)", f"▼ {_format_price(sl_price)}  {sl_lbl}"),
+            (
+                current_price,
+                "rgba(52, 82, 74, 0.72)",
+                f"● {_format_price(current_price, currency=resolved_currency)}  Current",
+            ),
+            (
+                tp_price,
+                "rgba(15, 138, 101, 0.92)",
+                f"▲ {_format_price(tp_price, currency=resolved_currency)}  {tp_lbl}",
+            ),
+            (
+                sl_price,
+                "rgba(200, 62, 77, 0.92)",
+                f"▼ {_format_price(sl_price, currency=resolved_currency)}  {sl_lbl}",
+            ),
         ]
         for price_level, ann_color, ann_text in price_annotations:
             fig.add_hline(
@@ -433,7 +495,10 @@ def create_plotly_forecast_chart(
                 f"▶ {safe_signal}</span>"
             ),
             x=0.015,
+            y=0.96,
             xanchor="left",
+            yanchor="top",
+            pad=dict(t=4, b=6),
             font=dict(family="Newsreader, Georgia, serif", size=18, color="#102a23"),
         ),
         font=dict(family="IBM Plex Mono, monospace", color="#34524a"),
@@ -445,22 +510,23 @@ def create_plotly_forecast_chart(
             orientation="h",
             yanchor="bottom",
             y=1.01,
-            xanchor="right",
-            x=1,
+            xanchor="left",
+            x=0,
             font=dict(size=10, color="#34524a"),
             bgcolor="rgba(251,253,251,0)",
         ),
-        margin=dict(l=20, r=140, t=65, b=20),
+        margin=dict(l=12, r=108, t=88, b=24),
         plot_bgcolor="#fbfdfb",
         paper_bgcolor="#fbfdfb",
         xaxis_rangeslider_visible=False,
-        height=610,
+        height=560,
     )
 
     fig.update_yaxes(
-        title_text="Price",
+        title_text=f"Price ({html.escape(resolved_currency)})",
         title_font=dict(size=10, color="#5a736b"),
         tickfont=dict(size=10, color="#34524a"),
+        automargin=True,
         showgrid=True,
         gridcolor="rgba(18, 49, 42, 0.07)",
         zeroline=False,
@@ -471,6 +537,7 @@ def create_plotly_forecast_chart(
         title_text="Vol",
         title_font=dict(size=9, color="#5a736b"),
         tickfont=dict(size=8, color="#5a736b"),
+        automargin=True,
         showgrid=False,
         zeroline=False,
         row=2,
@@ -480,6 +547,7 @@ def create_plotly_forecast_chart(
         title_text="RSI",
         title_font=dict(size=9, color="#5a736b"),
         tickfont=dict(size=9, color="#34524a"),
+        automargin=True,
         range=[0, 100],
         showgrid=True,
         gridcolor="rgba(18, 49, 42, 0.07)",
@@ -501,6 +569,7 @@ def create_plotly_forecast_chart(
 def create_equity_curve_chart(
     curve_df: pd.DataFrame,
     ticker: str = "",
+    currency: str = "USD",
 ) -> go.Figure:
     """
     Renders a 2-subplot Out-of-Sample Equity Curve (Strategy vs Buy-and-Hold)
@@ -510,6 +579,9 @@ def create_equity_curve_chart(
         return _empty_chart_figure("No out-of-sample equity curve available")
 
     dates = [pd.Timestamp(ts) for ts in curve_df.index] if isinstance(curve_df.index, pd.DatetimeIndex) else list(range(len(curve_df)))
+    resolved_currency = str(currency or "USD").strip() or "USD"
+    curr_prefix, curr_suffix = _currency_prefix_suffix(resolved_currency)
+    equity_unit = html.escape((curr_prefix or curr_suffix or resolved_currency).strip())
 
     fig = make_subplots(
         rows=2,
@@ -526,7 +598,7 @@ def create_equity_curve_chart(
             mode="lines",
             name="Strategy Equity",
             line=dict(color="#0f8a65", width=2.2),
-            hovertemplate="Strategy: $%{y:,.2f}<extra></extra>",
+            hovertemplate=f"Strategy: {curr_prefix}%{{y:,.2f}}{curr_suffix}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -538,7 +610,7 @@ def create_equity_curve_chart(
             mode="lines",
             name="Buy & Hold",
             line=dict(color="#6d847d", width=1.6, dash="dash"),
-            hovertemplate="Benchmark: $%{y:,.2f}<extra></extra>",
+            hovertemplate=f"Benchmark: {curr_prefix}%{{y:,.2f}}{curr_suffix}<extra></extra>",
         ),
         row=1,
         col=1,
@@ -570,6 +642,10 @@ def create_equity_curve_chart(
         title=dict(
             text=f"<b>{title_prefix}Out-of-Sample Equity Curve & Drawdown</b>",
             x=0.02,
+            y=0.95,
+            xanchor="left",
+            yanchor="top",
+            pad=dict(t=4, b=6),
             font=dict(family="Newsreader, Georgia, serif", size=16, color="#102a23"),
         ),
         font=dict(family="IBM Plex Mono, monospace", color="#34524a"),
@@ -577,12 +653,19 @@ def create_equity_curve_chart(
         hovermode="x unified",
         hoverlabel=dict(bgcolor="#fbfdfb", bordercolor="rgba(18,49,42,0.22)", font=dict(color="#102a23")),
         showlegend=True,
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1, font=dict(size=10)),
-        margin=dict(l=20, r=20, t=55, b=20),
+        legend=dict(
+            orientation="h",
+            yanchor="bottom",
+            y=1.01,
+            xanchor="left",
+            x=0,
+            font=dict(size=10),
+        ),
+        margin=dict(l=12, r=16, t=76, b=24),
         plot_bgcolor="#fbfdfb",
         paper_bgcolor="#fbfdfb",
         height=380,
     )
-    fig.update_yaxes(title_text="Equity ($)", showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=1, col=1)
-    fig.update_yaxes(title_text="DD (%)", showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=2, col=1)
+    fig.update_yaxes(title_text=f"Equity ({equity_unit})", automargin=True, showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=1, col=1)
+    fig.update_yaxes(title_text="DD (%)", automargin=True, showgrid=True, gridcolor="rgba(18, 49, 42, 0.07)", row=2, col=1)
     return fig

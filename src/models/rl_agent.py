@@ -245,19 +245,50 @@ class DQNTradingAgent:
         gamma: float = 0.98,
         lr: float = 1e-3,
         seed: int = 42,
+        device: str = "auto",
     ) -> None:
+        norm_device = str(device or "auto").strip().lower()
+        if norm_device not in ("auto", "cpu", "cuda", "mps"):
+            raise ValueError(
+                f"Unsupported device '{device}'. Expected 'auto', 'cpu', 'cuda', or 'mps'."
+            )
         self.model_path = Path(model_path) if model_path is not None else MODELS_DIR / "rl_dqn_agent.pth"
         self.feature_schema = feature_schema
         self.feature_cols: List[str] = get_feature_cols(feature_schema)
-        self.hidden_dim = int(hidden_dim)
+        self.hidden_dim = min(64, max(8, int(hidden_dim)))
         self.gamma = float(gamma)
         self.lr = float(lr)
         self.seed = int(seed)
-        self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        self.requested_device = norm_device
+        self.device = self._resolve_device(norm_device)
 
         self.scaler: Optional[StandardScaler] = None
         self.q_net: Optional[_QNetwork] = None
         self.metadata: Dict[str, Any] = {}
+
+    @staticmethod
+    def _resolve_device(requested: str) -> torch.device:
+        req = str(requested or "auto").strip().lower()
+        if req == "cpu":
+            return torch.device("cpu")
+        if req == "cuda":
+            if torch.cuda.is_available():
+                return torch.device("cuda")
+            logger.warning("CUDA requested for DQNTradingAgent, but CUDA is unavailable; using CPU.")
+            return torch.device("cpu")
+        if req == "mps":
+            if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+                return torch.device("mps")
+            return torch.device("cpu")
+        if torch.cuda.is_available():
+            return torch.device("cuda")
+        if hasattr(torch.backends, "mps") and torch.backends.mps.is_available():
+            return torch.device("mps")
+        return torch.device("cpu")
+
+    def _release_device_cache(self) -> None:
+        if self.device is not None and self.device.type == "cuda" and torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def _prepare_matrix(self, df: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray]:
         if df is None or df.empty:
@@ -293,6 +324,7 @@ class DQNTradingAgent:
             raise ValueError("train_ratio must be in [0.5, 1.0].")
 
         _set_seed(self.seed)
+        effective_batch_size = min(32, max(1, int(batch_size)))
         X_raw, prices = self._prepare_matrix(df)
         split_idx = int(len(X_raw) * train_ratio)
         if split_idx < 20:
@@ -318,47 +350,50 @@ class DQNTradingAgent:
         episode_equities: List[float] = []
         step_count = 0
 
-        for ep in range(episodes):
-            epsilon = eps_end + (eps_start - eps_end) * max(0.0, 1.0 - ep / max(episodes - 1, 1))
-            obs, _ = env.reset(seed=self.seed + ep)
-            done = False
-            while not done:
-                if random.random() < epsilon:
-                    action = int(env.action_space.sample())
-                else:
-                    with torch.no_grad():
-                        obs_t = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
-                        action = int(torch.argmax(self.q_net(obs_t), dim=1).item())
+        try:
+            for ep in range(episodes):
+                epsilon = eps_end + (eps_start - eps_end) * max(0.0, 1.0 - ep / max(episodes - 1, 1))
+                obs, _ = env.reset(seed=self.seed + ep)
+                done = False
+                while not done:
+                    if random.random() < epsilon:
+                        action = int(env.action_space.sample())
+                    else:
+                        with torch.no_grad():
+                            obs_t = torch.tensor(obs, dtype=torch.float32, device=self.device).unsqueeze(0)
+                            action = int(torch.argmax(self.q_net(obs_t), dim=1).item())
 
-                next_obs, reward, terminated, truncated, info = env.step(action)
-                done = terminated or truncated
-                replay.append((obs, action, reward, next_obs, done))
-                obs = next_obs
-                step_count += 1
+                    next_obs, reward, terminated, truncated, info = env.step(action)
+                    done = terminated or truncated
+                    replay.append((obs, action, reward, next_obs, done))
+                    obs = next_obs
+                    step_count += 1
 
-                if len(replay) >= batch_size:
-                    batch = random.sample(replay, batch_size)
-                    b_obs = torch.tensor(np.array([x[0] for x in batch]), dtype=torch.float32, device=self.device)
-                    b_act = torch.tensor([x[1] for x in batch], dtype=torch.long, device=self.device).unsqueeze(1)
-                    b_rew = torch.tensor([x[2] for x in batch], dtype=torch.float32, device=self.device).unsqueeze(1)
-                    b_nxt = torch.tensor(np.array([x[3] for x in batch]), dtype=torch.float32, device=self.device)
-                    b_don = torch.tensor([float(x[4]) for x in batch], dtype=torch.float32, device=self.device).unsqueeze(1)
+                    if len(replay) >= effective_batch_size:
+                        batch = random.sample(replay, effective_batch_size)
+                        b_obs = torch.tensor(np.array([x[0] for x in batch]), dtype=torch.float32, device=self.device)
+                        b_act = torch.tensor([x[1] for x in batch], dtype=torch.long, device=self.device).unsqueeze(1)
+                        b_rew = torch.tensor([x[2] for x in batch], dtype=torch.float32, device=self.device).unsqueeze(1)
+                        b_nxt = torch.tensor(np.array([x[3] for x in batch]), dtype=torch.float32, device=self.device)
+                        b_don = torch.tensor([float(x[4]) for x in batch], dtype=torch.float32, device=self.device).unsqueeze(1)
 
-                    q_vals = self.q_net(b_obs).gather(1, b_act)
-                    with torch.no_grad():
-                        max_next_q = target_net(b_nxt).max(dim=1, keepdim=True).values
-                        target_q = b_rew + self.gamma * (1.0 - b_don) * max_next_q
+                        q_vals = self.q_net(b_obs).gather(1, b_act)
+                        with torch.no_grad():
+                            max_next_q = target_net(b_nxt).max(dim=1, keepdim=True).values
+                            target_q = b_rew + self.gamma * (1.0 - b_don) * max_next_q
 
-                    loss = criterion(q_vals, target_q)
-                    optimizer.zero_grad()
-                    loss.backward()
-                    nn.utils.clip_grad_norm_(self.q_net.parameters(), 1.0)
-                    optimizer.step()
+                        loss = criterion(q_vals, target_q)
+                        optimizer.zero_grad()
+                        loss.backward()
+                        nn.utils.clip_grad_norm_(self.q_net.parameters(), 1.0)
+                        optimizer.step()
 
-                if step_count % 64 == 0:
-                    target_net.load_state_dict(self.q_net.state_dict())
+                    if step_count % 64 == 0:
+                        target_net.load_state_dict(self.q_net.state_dict())
 
-            episode_equities.append(round(float(info["equity"]), 2))
+                episode_equities.append(round(float(info["equity"]), 2))
+        finally:
+            self._release_device_cache()
 
         oos_metrics: Dict[str, Any] = {}
         if len(X_raw) - split_idx >= 10:
@@ -371,6 +406,9 @@ class DQNTradingAgent:
         self.metadata = {
             "model_type": "DQNTradingAgent",
             "feature_schema": self.feature_schema,
+            "device": str(self.device),
+            "batch_size": effective_batch_size,
+            "hidden_dim": self.hidden_dim,
             "trained_ticker": ticker,
             "trained_interval": interval,
             "episodes": int(episodes),
@@ -382,6 +420,27 @@ class DQNTradingAgent:
         if save:
             self.save_model()
         return dict(self.metadata)
+
+    def evaluate_on_df(
+        self,
+        test_df: pd.DataFrame,
+        interval: str = "1d",
+        ticker: str = "",
+        slippage: float = 0.0005,
+        execution: str = "next_open",
+    ) -> Dict[str, Any]:
+        """Evaluates the already-loaded DQN policy on ``test_df`` without retraining."""
+        if self.q_net is None or self.scaler is None:
+            raise RuntimeError("DQNTradingAgent is not trained or loaded.")
+        if test_df is None or len(test_df) < 2:
+            return {"n_eval": 0, "sharpe_ratio": 0.0}
+        work = test_df.sort_index() if not test_df.index.is_monotonic_increasing else test_df.copy()
+        work["RL_Signal"] = self.predict_series(work)
+        kpis = StrategyBacktester(slippage=slippage, execution=execution).run_backtest(
+            work, signal_column="RL_Signal", interval=interval, ticker=ticker
+        )
+        kpis["n_eval"] = int(len(work))
+        return kpis
 
     def predict_series(self, df: pd.DataFrame) -> pd.Series:
         """Rolls the greedy DQN policy sequentially across ``df`` and returns 5-class signals."""

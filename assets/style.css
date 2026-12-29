@@ -334,6 +334,192 @@ code, pre, kbd, samp {
 #sv-workspace {
     gap: 18px !important;
     align-items: flex-start !important;
+    width: 100% !important;
+}
+
+/* Keep the left controls rail comfortably wide on desktop/laptop so labels never clip */
+#sv-controls-col {
+    flex: 0 0 clamp(310px, 27vw, 390px) !important;
+    min-width: 310px !important;
+    max-width: 420px !important;
+}
+
+#sv-results-col {
+    flex: 1 1 0% !important;
+    min-width: 0 !important;
+    width: auto !important;
+}
+
+/* ── Dedicated Single Progress Tracker Card ────────────────────────── */
+#sv-progress-host {
+    position: relative !important;
+    width: 100% !important;
+    min-height: 0 !important;
+    padding: 0 !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    box-shadow: none !important;
+    overflow: visible !important;
+    scroll-margin-top: 16px;
+}
+
+#sv-progress-host > .html-container,
+#sv-progress-host .prose {
+    padding: 0 !important;
+    margin: 0 !important;
+    background: transparent !important;
+    border: none !important;
+    min-height: 0 !important;
+}
+
+/* Collapse completely when idle so no empty strip appears */
+#sv-progress-host .wrap.hide {
+    display: none !important;
+}
+
+/* Render Gradio's StatusTracker in normal document flow as one sleek sage-jade card */
+#sv-progress-host .wrap:not(.hide) {
+    position: relative !important;
+    inset: auto !important;
+    top: auto !important;
+    right: auto !important;
+    left: auto !important;
+    bottom: auto !important;
+    width: 100% !important;
+    min-height: 82px !important;
+    padding: 16px 20px !important;
+    margin: 0 0 12px 0 !important;
+    border-radius: var(--sv-radius) !important;
+    background: var(--sv-surface) !important;
+    border: 1px solid var(--sv-border-jade) !important;
+    box-shadow: var(--sv-shadow-md) !important;
+    backdrop-filter: blur(14px) !important;
+    -webkit-backdrop-filter: blur(14px) !important;
+    display: flex !important;
+    flex-direction: column !important;
+    justify-content: center !important;
+    align-items: stretch !important;
+    gap: 10px !important;
+    overflow: hidden !important;
+    z-index: 3 !important;
+    animation: svFadeUp 0.25s var(--sv-ease) both !important;
+}
+
+#sv-progress-host .eta-bar {
+    position: absolute !important;
+    inset: 0 !important;
+    background: linear-gradient(90deg, rgba(92, 244, 184, 0.16), rgba(43, 212, 150, 0.06)) !important;
+    opacity: 1 !important;
+    z-index: 0 !important;
+}
+
+#sv-progress-host .progress-level {
+    position: relative !important;
+    z-index: 2 !important;
+    display: flex !important;
+    flex-direction: column !important;
+    align-items: stretch !important;
+    gap: 10px !important;
+    width: 100% !important;
+}
+
+#sv-progress-host .progress-level-inner {
+    margin: 0 !important;
+    padding: 0 82px 0 0 !important;
+    font-family: var(--font-mono) !important;
+    font-size: 0.78rem !important;
+    font-weight: 500 !important;
+    line-height: 1.4 !important;
+    color: var(--sv-ink) !important;
+    text-align: left !important;
+    overflow-wrap: anywhere !important;
+}
+
+#sv-progress-host .progress-bar-wrap,
+.input-image-wrap .progress-bar-wrap {
+    width: 100% !important;
+    height: 8px !important;
+    border-radius: 999px !important;
+    border: none !important;
+    background: rgba(16, 42, 35, 0.09) !important;
+    overflow: hidden !important;
+}
+
+#sv-progress-host .progress-bar,
+.input-image-wrap .progress-bar {
+    height: 100% !important;
+    border-radius: 999px !important;
+    background: linear-gradient(90deg, #0f7b5b 0%, #2bd496 55%, #5cf4b8 100%) !important;
+    transition: transform 0.2s linear, width 0.2s linear !important;
+}
+
+#sv-progress-host .meta-text-center,
+#sv-progress-host .meta-text {
+    position: absolute !important;
+    top: 14px !important;
+    right: 16px !important;
+    bottom: auto !important;
+    left: auto !important;
+    transform: none !important;
+    z-index: 3 !important;
+    padding: 3px 9px !important;
+    border-radius: 999px !important;
+    background: rgba(82, 240, 178, 0.20) !important;
+    border: 1px solid rgba(23, 159, 113, 0.22) !important;
+    color: var(--sv-jade-deep) !important;
+    font-family: var(--font-mono) !important;
+    font-size: 0.70rem !important;
+    font-weight: 600 !important;
+    line-height: 1.3 !important;
+    white-space: nowrap !important;
+}
+
+#sv-progress-host .loading {
+    position: relative !important;
+    z-index: 2 !important;
+    display: flex !important;
+    align-items: center !important;
+    justify-content: center !important;
+    color: var(--sv-jade-deep) !important;
+}
+
+#sv-progress-host .error,
+#sv-progress-host .validation-error {
+    position: relative !important;
+    z-index: 3 !important;
+    border-radius: var(--sv-radius-sm) !important;
+    background: rgba(252, 232, 234, 0.96) !important;
+    border: 1px solid rgba(200, 62, 77, 0.35) !important;
+    color: var(--sv-crimson) !important;
+    font-family: var(--font-sans) !important;
+    font-size: 0.84rem !important;
+    padding: 10px 14px !important;
+}
+
+/* Keep image upload status overlay neat and clipped inside the dropzone */
+.input-image-wrap .wrap.default,
+.input-image-wrap .wrap.center {
+    border-radius: var(--sv-radius-sm) !important;
+    background: rgba(245, 249, 246, 0.90) !important;
+    backdrop-filter: blur(6px) !important;
+    overflow: hidden !important;
+}
+
+.input-image-wrap .meta-text,
+.input-image-wrap .meta-text-center {
+    font-family: var(--font-mono) !important;
+    font-size: 0.70rem !important;
+    color: var(--sv-jade-deep) !important;
+}
+
+/* Defensive safeguard: never let any Gradio card spill its status text outside */
+#signal-zone,
+#metadata-zone,
+#risk-card,
+#chart-container,
+#backtest-accordion {
+    min-width: 0 !important;
 }
 
 /* ── Left Rail Card ────────────────────────────────────────────────── */
@@ -406,10 +592,13 @@ code, pre, kbd, samp {
 .input-image-wrap span[data-testid="block-info"] {
     font-family: var(--font-mono) !important;
     font-size: 0.68rem !important;
-    letter-spacing: 0.05em !important;
+    letter-spacing: 0.04em !important;
     color: var(--sv-ink-2) !important;
     background: var(--sv-surface-tint) !important;
     border-bottom: 1px solid var(--sv-border) !important;
+    white-space: normal !important;
+    word-break: break-word !important;
+    line-height: 1.35 !important;
 }
 
 /* ── Manual Overrides Accordion ────────────────────────────────────── */
@@ -538,6 +727,8 @@ code, pre, kbd, samp {
 .panel-card .gallery,
 .panel-card .examples-holder {
     margin-top: 6px !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
 }
 
 .panel-card table.table,
@@ -545,6 +736,7 @@ code, pre, kbd, samp {
     border-radius: var(--sv-radius-sm) !important;
     overflow: hidden !important;
     border: 1px solid var(--sv-border) !important;
+    width: 100% !important;
 }
 
 .panel-card .gallery-item,
@@ -610,12 +802,89 @@ code, pre, kbd, samp {
     padding: 1px 6px;
     font-size: 0.80rem;
     font-weight: 500;
+    overflow-wrap: anywhere;
+}
+
+/* ── Inline SVG Icons & Consensus Status Pills ─────────────────────── */
+.sv-icon {
+    display: inline-block;
+    vertical-align: -0.18em;
+    flex-shrink: 0;
+    margin-right: 6px;
+}
+
+.sv-icon-dot {
+    vertical-align: -0.08em;
+}
+
+.sv-banner-item {
+    display: inline;
+}
+
+.sv-banner-item .sv-icon {
+    vertical-align: -0.19em;
+    margin-right: 5px;
+}
+
+.sv-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 9px 2px 7px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    vertical-align: middle;
+    white-space: nowrap;
+}
+
+.sv-badge .sv-icon {
+    margin-right: 0;
+    vertical-align: middle;
+}
+
+.sv-badge-ok {
+    background: rgba(215, 246, 232, 0.90);
+    border: 1px solid rgba(15, 123, 91, 0.28);
+    color: #0c4b37;
+}
+
+.sv-badge-warn {
+    background: rgba(254, 243, 220, 0.92);
+    border: 1px solid rgba(168, 108, 14, 0.30);
+    color: #6b4506;
+}
+
+.sv-badge-info {
+    background: rgba(224, 242, 243, 0.90);
+    border: 1px solid rgba(29, 109, 118, 0.26);
+    color: #134b52;
+}
+
+#risk-card .prose td:first-child .sv-icon {
+    vertical-align: -0.16em;
+    margin-right: 7px;
+}
+
+#signal-zone .prose h3 .sv-icon,
+#risk-card .prose h3 .sv-icon,
+#backtest-accordion .prose h3 .sv-icon,
+#backtest-accordion .prose h4 .sv-icon {
+    vertical-align: -0.14em;
+    margin-right: 7px;
 }
 
 /* ── Top Output Bento Row ──────────────────────────────────────────── */
 .output-row {
     gap: 14px !important;
     align-items: stretch !important;
+    width: 100% !important;
+}
+
+.output-row > div {
+    min-width: 0 !important;
 }
 
 /* ── Signal Card ───────────────────────────────────────────────────── */
@@ -707,6 +976,8 @@ code, pre, kbd, samp {
     padding: 1px 7px !important;
     font-size: 0.79rem !important;
     font-weight: 500 !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
 }
 
 /* ── Risk Management Ledger Card ───────────────────────────────────── */
@@ -717,6 +988,8 @@ code, pre, kbd, samp {
     padding: 18px 22px !important;
     box-shadow: var(--sv-shadow-md) !important;
     backdrop-filter: blur(14px) !important;
+    overflow-x: auto !important;
+    -webkit-overflow-scrolling: touch;
     transition: transform 0.25s var(--sv-ease), box-shadow 0.25s var(--sv-ease), border-color 0.25s var(--sv-ease) !important;
 }
 
@@ -888,6 +1161,8 @@ code, pre, kbd, samp {
     border-radius: 5px !important;
     padding: 1px 6px !important;
     font-size: 0.82rem !important;
+    overflow-wrap: anywhere !important;
+    word-break: break-word !important;
 }
 
 /* ── Footer Colophon ───────────────────────────────────────────────── */
@@ -981,32 +1256,539 @@ code, pre, kbd, samp {
     100% { background-position: 100% 50%; }
 }
 
-/* ── Responsive Layout ─────────────────────────────────────────────── */
+/* ── Responsive Layout (Tablet & Mobile-First Refinements) ─────────── */
+@media (max-width: 1080px) {
+    #sv-controls-col {
+        flex: 0 0 310px !important;
+        min-width: 300px !important;
+    }
+}
+
 @media (max-width: 960px) {
     .gradio-container {
-        padding: 12px 14px 22px !important;
+        padding: 12px 14px 24px !important;
+    }
+    .sv-header-shell {
+        gap: 14px;
+        margin-bottom: 14px;
     }
     .sv-nav-tags {
         display: none;
     }
     .sv-hero-title {
-        font-size: 1.85rem;
+        font-size: clamp(1.7rem, 4.6vw, 2.2rem);
+    }
+    #sv-workspace {
+        flex-direction: column !important;
+        gap: 14px !important;
+    }
+    #sv-controls-col,
+    #sv-results-col {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        min-width: 0 !important;
+        max-width: 100% !important;
+    }
+    .sv-ambient-orb {
+        opacity: 0.26;
+    }
+}
+
+@media (max-width: 768px) {
+    .output-row {
+        flex-direction: column !important;
+        gap: 12px !important;
+    }
+    .output-row > div {
+        flex: 1 1 100% !important;
+        width: 100% !important;
+        min-width: 0 !important;
+    }
+    #signal-zone,
+    #metadata-zone,
+    #risk-card {
+        padding: 16px 16px !important;
+    }
+    #signal-zone .prose h3 {
+        font-size: 1.24rem !important;
+    }
+    #chart-container {
+        width: 100% !important;
+        max-width: 100% !important;
+        overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch;
     }
 }
 
 @media (max-width: 640px) {
+    .gradio-container {
+        padding: max(10px, env(safe-area-inset-top)) 10px max(24px, env(safe-area-inset-bottom)) !important;
+    }
     .sv-pill-nav {
-        padding: 8px 10px;
+        padding: 8px 10px 8px 12px;
+        gap: 10px;
+    }
+    .sv-brand-mark {
+        width: 28px;
+        height: 28px;
+    }
+    .sv-brand-name {
+        font-size: 0.92rem;
     }
     .sv-live-pill {
-        font-size: 0.62rem;
+        font-size: 0.60rem;
         padding: 6px 10px;
+        gap: 6px;
+    }
+    .sv-hero {
+        padding: 2px 6px 0;
+    }
+    .sv-eyebrow {
+        font-size: 0.62rem;
+        letter-spacing: 0.13em;
+    }
+    .sv-hero-title {
+        font-size: clamp(1.48rem, 6.4vw, 1.92rem);
+        line-height: 1.16;
     }
     .sv-hero-sub {
-        font-size: 0.85rem;
+        font-size: 0.84rem;
+        line-height: 1.54;
     }
+    .panel-card {
+        padding: 14px !important;
+        border-radius: 16px !important;
+    }
+    /* Comfortable mobile touch targets (>= 44px) & prevent iOS auto-zoom on inputs */
     #analyze-btn {
+        min-height: 48px !important;
+        font-size: 0.78rem !important;
+    }
+    .overlay-checks label {
+        min-height: 44px !important;
+        display: inline-flex !important;
+        align-items: center !important;
+        padding: 8px 16px !important;
+    }
+    .overrides-accordion .label-wrap,
+    #backtest-accordion .label-wrap {
         min-height: 46px !important;
+        display: flex !important;
+        align-items: center !important;
+    }
+    .panel-card input,
+    .panel-card select,
+    .panel-card textarea {
+        font-size: 16px !important;
+    }
+    /* Mobile progress card: stack description cleanly above bar with inline badge */
+    #sv-progress-host .wrap:not(.hide) {
+        padding: 14px 14px !important;
+        min-height: 76px !important;
+        border-radius: 15px !important;
+    }
+    #sv-progress-host .progress-level-inner {
+        padding: 0 68px 0 0 !important;
+        font-size: 0.73rem !important;
+    }
+    #sv-progress-host .meta-text-center,
+    #sv-progress-host .meta-text {
+        top: 12px !important;
+        right: 12px !important;
+        font-size: 0.66rem !important;
+        padding: 2px 7px !important;
+    }
+    /* Scrollable sample chart thumbnails without stretching card */
+    .panel-card .examples-holder,
+    .panel-card .gallery {
+        max-width: 100% !important;
+    }
+    /* Risk table readable on narrow phones */
+    #risk-card .prose th,
+    #risk-card .prose td {
+        padding: 8px 8px !important;
+        font-size: 0.81rem !important;
+    }
+    #risk-card .prose td:last-child code {
+        font-size: 0.80rem !important;
+        padding: 2px 7px !important;
+        white-space: nowrap !important;
+    }
+    /* Horizontally scrollable tab bar on mobile */
+    #backtest-accordion .tab-nav {
+        flex-wrap: nowrap !important;
+        overflow-x: auto !important;
+        -webkit-overflow-scrolling: touch;
+        scrollbar-width: none;
+    }
+    #backtest-accordion .tab-nav::-webkit-scrollbar {
+        display: none;
+    }
+    #backtest-accordion .tab-nav button {
+        min-height: 44px !important;
+        white-space: nowrap !important;
+        font-size: 0.72rem !important;
+        padding: 8px 14px !important;
+    }
+    #backtest-accordion .prose {
+        font-size: 0.82rem !important;
+        padding: 8px 10px 12px !important;
+        overflow-wrap: anywhere;
+    }
+    .sv-footer {
+        flex-direction: column;
+        gap: 4px;
+        text-align: center;
+        padding: 16px 8px 8px;
+    }
+    .sv-footer-sep {
+        display: none;
+    }
+}
+
+@media (max-width: 420px) {
+    .sv-brand-name {
+        font-size: 0.86rem;
+    }
+    .sv-live-pill {
+        font-size: 0.56rem;
+        padding: 5px 8px;
+        letter-spacing: 0.04em;
+    }
+    .sv-hero-title {
+        font-size: 1.42rem;
+    }
+    #signal-zone .prose h3 {
+        font-size: 1.14rem !important;
+    }
+}
+
+@media (hover: none) {
+    #signal-zone:hover,
+    #metadata-zone:hover,
+    #risk-card:hover,
+    .panel-card:hover,
+    #chart-container:hover,
+    .sv-news-shock-card:hover,
+    .sv-memory-card:hover {
+        transform: none !important;
+    }
+}
+
+/* ── Top-Level Workspace Tabs & Pipeline Toggles ───────────────────── */
+#sv-main-tabs > .tab-nav {
+    border-bottom: 1px solid var(--sv-border) !important;
+    gap: 8px !important;
+    margin-bottom: 16px !important;
+    padding: 0 4px !important;
+}
+
+#sv-main-tabs > .tab-nav button {
+    font-family: var(--font-mono) !important;
+    font-size: 0.76rem !important;
+    font-weight: 600 !important;
+    letter-spacing: 0.05em !important;
+    color: var(--sv-ink-muted) !important;
+    border-radius: 999px !important;
+    padding: 9px 18px !important;
+    margin-bottom: 8px !important;
+    border: 1px solid transparent !important;
+    background: rgba(251, 253, 251, 0.55) !important;
+    transition: all 0.2s var(--sv-ease) !important;
+}
+
+#sv-main-tabs > .tab-nav button.selected {
+    color: #0b3a2c !important;
+    background: rgba(82, 240, 178, 0.24) !important;
+    border-color: var(--sv-jade-mid) !important;
+    box-shadow: 0 2px 10px -2px rgba(43, 212, 150, 0.30) !important;
+}
+
+.pipeline-check {
+    background: rgba(255, 255, 255, 0.72) !important;
+    border: 1px solid var(--sv-border) !important;
+    border-radius: 10px !important;
+    padding: 6px 10px !important;
+    margin: 4px 0 !important;
+}
+
+.pipeline-check label {
+    font-family: var(--font-sans) !important;
+    font-size: 0.81rem !important;
+    font-weight: 500 !important;
+    color: var(--sv-ink) !important;
+}
+
+/* ── News & Historical Shock Context Card ──────────────────────────── */
+#news-shock-card,
+#memory-summary-card,
+#memory-table-card,
+#memory-action-banner {
+    background: transparent !important;
+    border: none !important;
+    padding: 0 !important;
+    box-shadow: none !important;
+}
+
+.sv-news-shock-card,
+.sv-memory-card {
+    background: var(--sv-surface) !important;
+    border: 1px solid var(--sv-border) !important;
+    border-radius: var(--sv-radius) !important;
+    padding: 18px 22px !important;
+    box-shadow: var(--sv-shadow-md) !important;
+    backdrop-filter: blur(14px) !important;
+    transition: border-color 0.24s var(--sv-ease), box-shadow 0.24s var(--sv-ease) !important;
+}
+
+.sv-news-shock-card:hover,
+.sv-memory-card:hover {
+    border-color: var(--sv-border-strong) !important;
+    box-shadow: var(--sv-shadow-lg) !important;
+}
+
+.sv-ns-header h3,
+.sv-memory-card h3 {
+    font-family: var(--font-serif) !important;
+    font-size: 1.18rem !important;
+    font-weight: 500 !important;
+    color: var(--sv-ink) !important;
+    margin: 0 0 12px 0 !important;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.sv-ns-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 18px;
+}
+
+.sv-ns-col {
+    min-width: 0;
+}
+
+.sv-ns-subtitle {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 600;
+    letter-spacing: 0.12em;
+    color: var(--sv-ink-muted);
+    padding-bottom: 6px;
+    margin-bottom: 8px;
+    border-bottom: 1px solid rgba(18, 49, 42, 0.09);
+}
+
+.sv-ns-status-line {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 6px;
+}
+
+.sv-ns-meta,
+.sv-ns-adj,
+.sv-ns-muted,
+.sv-shock-latest {
+    font-size: 0.81rem;
+    color: var(--sv-ink-2);
+    line-height: 1.5;
+    margin: 0 0 10px 0;
+}
+
+.sv-ns-muted {
+    color: var(--sv-ink-muted);
+}
+
+.sv-sent-pill {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    white-space: nowrap;
+}
+
+.sv-sent-bull {
+    background: rgba(215, 246, 232, 0.90);
+    border: 1px solid rgba(15, 123, 91, 0.28);
+    color: #0c4b37;
+}
+
+.sv-sent-bear {
+    background: rgba(252, 232, 234, 0.92);
+    border: 1px solid rgba(200, 62, 77, 0.28);
+    color: #8b202d;
+}
+
+.sv-sent-neut {
+    background: rgba(224, 242, 243, 0.90);
+    border: 1px solid rgba(29, 109, 118, 0.24);
+    color: #134b52;
+}
+
+.sv-tag-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 7px;
+    border-radius: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.68rem;
+    font-weight: 500;
+    background: #eef4f0;
+    border: 1px solid var(--sv-border);
+    color: var(--sv-ink-2);
+}
+
+.sv-news-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.sv-news-item {
+    padding: 8px 10px;
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.68);
+    border: 1px solid rgba(18, 49, 42, 0.08);
+}
+
+.sv-news-title {
+    font-size: 0.82rem;
+    font-weight: 500;
+    color: var(--sv-ink);
+    line-height: 1.4;
+    margin-bottom: 4px;
+}
+
+.sv-news-title a {
+    color: var(--sv-ink);
+    text-decoration: none;
+    border-bottom: 1px dashed rgba(15, 123, 91, 0.35);
+}
+
+.sv-news-title a:hover {
+    color: var(--sv-jade-deep);
+    border-bottom-color: var(--sv-jade-deep);
+}
+
+.sv-news-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    color: var(--sv-ink-muted);
+}
+
+.sv-shock-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.79rem;
+}
+
+.sv-shock-table th {
+    font-family: var(--font-mono);
+    font-size: 0.66rem;
+    font-weight: 600;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--sv-ink-muted);
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--sv-border-strong);
+}
+
+.sv-shock-table td {
+    padding: 7px 8px;
+    border-bottom: 1px solid rgba(18, 49, 42, 0.07);
+    color: var(--sv-ink-2);
+    vertical-align: middle;
+}
+
+/* ── Prediction Memory & Self-Learning Tab ─────────────────────────── */
+.sv-action-bar {
+    gap: 10px !important;
+    margin-bottom: 12px !important;
+    flex-wrap: wrap !important;
+}
+
+.sv-memory-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 12px;
+    margin-bottom: 8px;
+}
+
+.sv-kpi-box {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    padding: 12px 14px;
+    border-radius: var(--sv-radius-sm);
+    background: rgba(255, 255, 255, 0.72);
+    border: 1px solid var(--sv-border);
+}
+
+.sv-kpi-lbl {
+    font-family: var(--font-mono);
+    font-size: 0.67rem;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--sv-ink-muted);
+}
+
+.sv-kpi-val {
+    font-family: var(--font-serif);
+    font-size: 1.32rem;
+    font-weight: 600;
+    color: var(--sv-ink);
+}
+
+.sv-kpi-sub {
+    font-family: var(--font-mono);
+    font-size: 0.69rem;
+    color: var(--sv-ink-2);
+}
+
+.sv-cat-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.sv-table-scroll {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 960px) {
+    .sv-ns-grid {
+        grid-template-columns: 1fr;
+    }
+    .sv-memory-kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+@media (max-width: 640px) {
+    .sv-memory-kpi-grid {
+        grid-template-columns: 1fr;
+    }
+    .sv-news-shock-card,
+    .sv-memory-card {
+        padding: 14px !important;
     }
 }
 

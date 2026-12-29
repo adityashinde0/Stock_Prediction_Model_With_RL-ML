@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "stock-vision-predictor"
-version = "0.3.0"
-description = "Multi-modal chart OCR, technical indicator engineering, ML signal classification, and BiLSTM trajectory forecasting dashboard."
+version = "0.5.0"
+description = "Multi-modal chart OCR, full-history global market ingestion, causal news/shock context, CPU-first HistGB/QuantileGB/BiLSTM forecasting, and SQLite self-learning dashboard."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }
@@ -15,17 +15,25 @@ dependencies = [
     "opencv-python-headless>=4.8.0",
     "easyocr>=1.7.0",
     "Pillow>=10.0.0",
+    "gymnasium>=0.29.0",
     "yfinance>=0.2.28",
     "ta>=0.10.2",
     "pandas>=2.0.0",
     "numpy>=1.24.0",
     "scikit-learn>=1.3.0",
-    "xgboost>=1.7.0",
     "plotly>=5.15.0",
     "gradio>=6.0.0",
 ]
 
 [project.optional-dependencies]
+gboost = [
+    "xgboost>=1.7.0",
+    "lightgbm>=4.0.0",
+]
+nlp = [
+    "vaderSentiment>=3.3.2",
+    "transformers>=4.40.0",
+]
 dev = [
     "pytest>=7.4.0",
     "pytest-cov>=4.1.0",

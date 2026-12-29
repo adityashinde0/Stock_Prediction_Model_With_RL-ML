@@ -200,7 +200,8 @@ def test_analyze_pipeline_whitespace_overrides_cold_start_and_schemas(
     short_raw = mock_ohlcv_dataframe.iloc[:210].copy()  # ~11 processed rows after EMA200
     with patch("app.MarketDataFetcher.fetch_data", return_value=short_raw):
         out_short = app.analyze_chart_pipeline(None, "AAPL", "1d", [])
-    assert out_short[0] == "### ⚠️ INSUFFICIENT HISTORY"
+    assert "INSUFFICIENT HISTORY" in out_short[0]
+    assert "<svg" in out_short[0]
     assert "at least **25** rows" in out_short[1]
 
     # 2. Sub-$10 FX data + whitespace overrides + mixed-schema banner
@@ -377,7 +378,9 @@ def test_cold_start_request_local_isolation(mock_ohlcv_dataframe, tmp_path, monk
     with patch("app.MarketDataFetcher.fetch_data", return_value=mock_ohlcv_dataframe):
         res = app.analyze_chart_pipeline(None, "AAPL", "1d", [])
 
-    assert res[0].startswith("### 🚨 PREDICTED SIGNAL:")
+    assert res[0].startswith("### ")
+    assert "PREDICTED SIGNAL:" in res[0]
+    assert "<svg" in res[0]
     assert fresh_clf.model is None
     assert fresh_fc.model is None
 
@@ -414,7 +417,8 @@ def test_fail_closed_when_disk_checkpoint_load_fails(mock_ohlcv_dataframe, tmp_p
         res = app.analyze_chart_pipeline(None, "AAPL", "1d", [])
 
     mock_load.assert_called_once()
-    assert res[0] == "### ❌ CHECKPOINT INTEGRITY ERROR"
+    assert "CHECKPOINT INTEGRITY ERROR" in res[0]
+    assert "<svg" in res[0]
     assert res[2].layout.height == 520
     assert res[4].layout.height == 320
     assert "Checkpoint Integrity Error" in res[6]
@@ -437,7 +441,8 @@ def test_fail_closed_when_disk_checkpoint_load_fails(mock_ohlcv_dataframe, tmp_p
         res_fc = app.analyze_chart_pipeline(None, "AAPL", "1d", [])
 
     mock_fc_load.assert_called_once()
-    assert res_fc[0] == "### ❌ CHECKPOINT INTEGRITY ERROR"
+    assert "CHECKPOINT INTEGRITY ERROR" in res_fc[0]
+    assert "<svg" in res_fc[0]
     assert res_fc[2].layout.height == 520
     assert res_fc[4].layout.height == 320
     assert "Checkpoint Integrity Error" in res_fc[6]
@@ -460,7 +465,8 @@ def test_live_price_zero_guard_and_empty_market_data_banner(
     # 1. Empty raw_df returns non-empty sanity_banner, themed 520/320 figures, and escaped ticker
     with patch("app.MarketDataFetcher.fetch_data", return_value=pd.DataFrame()):
         res_empty = app.analyze_chart_pipeline(None, "<img src=x onerror=alert(1)>", "1d", [])
-    assert res_empty[0] == "### ❌ ERROR: No Market Data"
+    assert "ERROR: No Market Data" in res_empty[0]
+    assert "<svg" in res_empty[0]
     assert res_empty[2].layout.height == 520
     assert res_empty[4].layout.height == 320
     assert "<img" not in res_empty[6].lower()
@@ -499,3 +505,27 @@ def test_live_price_zero_guard_and_empty_market_data_banner(
         res_zero = app.analyze_chart_pipeline(dummy_img, "AUTO-DETECT", "AUTO-DETECT", [])
 
     assert "Invalid Live Price" in res_zero[6]
+
+
+def test_svg_icons_scale_to_one_to_one_viewport():
+    """Icons must scale 24x24 paths into matching width/height so sanitizers cannot crop them."""
+    from src.ui.icons import consensus_badge_html, svg_icon
+
+    for name, size in [
+        ("check-circle", 13),
+        ("target", 14),
+        ("arrow-down-circle", 14),
+        ("arrow-up-circle", 14),
+        ("dot", 12),
+        ("shield", 18),
+        ("activity", 19),
+    ]:
+        markup = svg_icon(name, tone="ok", size=size)
+        assert f'width="{size}" height="{size}"' in markup
+        assert f'viewBox="0 0 {size} {size}"' in markup
+        assert f'transform="scale({size / 24.0:.4f})"' in markup
+        assert "\n" not in markup
+
+    badge = consensus_badge_html("ALIGNED", "ALIGNED")
+    assert 'transform="scale(' in badge
+    assert "ALIGNED" in badge

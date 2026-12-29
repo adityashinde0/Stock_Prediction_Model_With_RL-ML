@@ -21,7 +21,13 @@ class StrategyBacktester:
     Backtests trading signals against historical market prices and computes risk-adjusted metrics.
     """
 
-    def __init__(self, initial_capital: float = INITIAL_CAPITAL, fee: float = TRANSACTION_FEE):
+    def __init__(
+        self,
+        initial_capital: float = INITIAL_CAPITAL,
+        fee: float = TRANSACTION_FEE,
+        slippage: float = 0.0,
+        execution: str = "close",
+    ):
         if not np.isfinite(initial_capital) or initial_capital <= 0:
             raise ValueError(
                 f"initial_capital must be a finite positive number, got {initial_capital!r}."
@@ -30,8 +36,18 @@ class StrategyBacktester:
             raise ValueError(
                 f"fee must be a finite non-negative number, got {fee!r}."
             )
+        if not np.isfinite(slippage) or slippage < 0:
+            raise ValueError(
+                f"slippage must be a finite non-negative number, got {slippage!r}."
+            )
+        if execution not in ("close", "next_open"):
+            raise ValueError(
+                f"Unsupported execution mode '{execution}'. Expected 'close' or 'next_open'."
+            )
         self.initial_capital = float(initial_capital)
         self.fee = float(fee)
+        self.slippage = float(slippage)
+        self.execution = execution
 
     def run_backtest(
         self,
@@ -63,8 +79,12 @@ class StrategyBacktester:
         entry_equity = 0.0
         position = 0  # 0 = Cash, 1 = Long
         last_valid_price = 0.0
+        pending_signal: Optional[int] = None
         portfolio_values: List[float] = []
         trade_returns: List[float] = []
+
+        use_next_open = self.execution == "next_open" and "Open" in data.columns
+        total_cost = self.fee + self.slippage
 
         for _, row in data.iterrows():
             price = float(row["Adj Close"])
@@ -74,21 +94,44 @@ class StrategyBacktester:
                 portfolio_values.append(cash + (shares * last_valid_price))
                 continue
 
-            last_valid_price = price
-
-            if pd.notna(raw_sig):
-                signal = int(raw_sig)
-                if signal in (3, 4) and position == 0:
+            # Execute prior bar's signal at this bar's Open when using next_open mode
+            if use_next_open and pending_signal is not None:
+                open_px = float(row["Open"])
+                exec_px = open_px if np.isfinite(open_px) and open_px > 0 else price
+                if pending_signal in (3, 4) and position == 0:
                     entry_equity = cash
-                    shares = (cash * (1.0 - self.fee)) / price
+                    fill_px = exec_px * (1.0 + self.slippage)
+                    shares = (cash * (1.0 - self.fee)) / fill_px
                     cash = 0.0
                     position = 1
-                elif signal in (0, 1) and position == 1:
-                    cash = shares * price * (1.0 - self.fee)
+                elif pending_signal in (0, 1) and position == 1:
+                    fill_px = exec_px * (1.0 - self.slippage)
+                    cash = shares * fill_px * (1.0 - self.fee)
                     if entry_equity > 0:
                         trade_returns.append((cash - entry_equity) / entry_equity)
                     shares = 0.0
                     position = 0
+                pending_signal = None
+
+            last_valid_price = price
+
+            if pd.notna(raw_sig):
+                signal = int(raw_sig)
+                if use_next_open:
+                    if signal in (0, 1, 3, 4):
+                        pending_signal = signal
+                else:
+                    if signal in (3, 4) and position == 0:
+                        entry_equity = cash
+                        shares = (cash * (1.0 - total_cost)) / price
+                        cash = 0.0
+                        position = 1
+                    elif signal in (0, 1) and position == 1:
+                        cash = shares * price * (1.0 - total_cost)
+                        if entry_equity > 0:
+                            trade_returns.append((cash - entry_equity) / entry_equity)
+                        shares = 0.0
+                        position = 0
 
             portfolio_values.append(cash + (shares * price))
 
@@ -204,6 +247,25 @@ class StrategyBacktester:
                 else None
             ),
         }
+
+    def run_ema_crossover_baseline(
+        self,
+        df: pd.DataFrame,
+        fast: int = 7,
+        slow: int = 21,
+        interval: str = "1d",
+        ticker: str = "",
+    ) -> Dict[str, Any]:
+        """Evaluates a simple EMA fast/slow crossover baseline on the exact same cost model."""
+        if df is None or df.empty:
+            raise ValueError("Cannot run EMA baseline on an empty DataFrame.")
+        tmp = df.copy()
+        ema_fast = tmp["Adj Close"].ewm(span=fast, adjust=False).mean()
+        ema_slow = tmp["Adj Close"].ewm(span=slow, adjust=False).mean()
+        tmp["_EMA_Sig"] = np.where(ema_fast > ema_slow, 3, 1)
+        return self.run_backtest(
+            tmp, signal_column="_EMA_Sig", interval=interval, ticker=ticker
+        )
 
 
 # --- Standalone Verification Block ---

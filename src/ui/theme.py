@@ -34,12 +34,87 @@ PALETTE = {
 
 CUSTOM_HEAD = """
 <meta name="color-scheme" content="light" />
+<meta name="theme-color" content="#edf2ee" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link
   href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500;600&family=Inter:wght@400;500;600;700&family=Newsreader:ital,opsz,wght@0,6..72,400;0,6..72,500;0,6..72,600;1,6..72,400&display=swap"
   rel="stylesheet"
 />
+<script>
+  (function () {
+    function scrollProgressIntoView() {
+      try {
+        if (window.innerWidth > 960) return;
+        var host = document.getElementById("sv-progress-host") || document.getElementById("sv-results-col");
+        if (host) {
+          setTimeout(function () {
+            host.scrollIntoView({ behavior: "smooth", block: "start" });
+          }, 120);
+        }
+      } catch (_) {}
+    }
+
+    function tunePlotlyForViewport() {
+      try {
+        if (!window.Plotly) return;
+        var isMobile = window.innerWidth <= 640;
+        var plots = document.querySelectorAll("#chart-container .js-plotly-plot");
+        plots.forEach(function (el) {
+          var layout = el.layout || {};
+          var isForecast = layout.annotations && layout.annotations.some(function (a) {
+            return a.text && (a.text.indexOf("Current") !== -1 || a.text.indexOf("TP") !== -1 || a.text.indexOf("SL") !== -1 || a.text.indexOf("Support") !== -1);
+          });
+          if (!isForecast) return;
+          var targetR = isMobile ? 64 : 108;
+          var targetH = isMobile ? 460 : 560;
+          var targetT = isMobile ? 96 : 88;
+          if (!layout.margin || layout.margin.r !== targetR || layout.height !== targetH) {
+            window.Plotly.relayout(el, {
+              "margin.l": isMobile ? 6 : 12,
+              "margin.r": targetR,
+              "margin.t": targetT,
+              "height": targetH,
+              "legend.font.size": isMobile ? 9 : 10
+            });
+          }
+        });
+      } catch (_) {}
+    }
+
+    document.addEventListener("click", function (ev) {
+      var btn = ev.target && ev.target.closest ? ev.target.closest("#analyze-btn") : null;
+      if (btn) scrollProgressIntoView();
+    }, true);
+
+    var resizeTimer = null;
+    window.addEventListener("resize", function () {
+      clearTimeout(resizeTimer);
+      resizeTimer = setTimeout(tunePlotlyForViewport, 180);
+    });
+
+    if (typeof MutationObserver !== "undefined") {
+      var mo = new MutationObserver(function (mutations) {
+        var hasNewPlot = mutations.some(function (m) {
+          if (!m.addedNodes || !m.addedNodes.length) return false;
+          for (var i = 0; i < m.addedNodes.length; i++) {
+            var n = m.addedNodes[i];
+            if (n.nodeType === 1 && (n.classList.contains("js-plotly-plot") || (n.querySelector && n.querySelector(".js-plotly-plot")))) {
+              return true;
+            }
+          }
+          return false;
+        });
+        if (!hasNewPlot) return;
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(tunePlotlyForViewport, 150);
+      });
+      if (document.documentElement) {
+        mo.observe(document.documentElement, { childList: true, subtree: true });
+      }
+    }
+  })();
+</script>
 """
 
 
@@ -350,21 +425,22 @@ def create_awaiting_forecast_figure() -> go.Figure:
 
     fig.add_annotation(
         x=0.5,
-        y=0.54,
+        y=0.56,
         xref="paper",
         yref="paper",
         text="<b>Awaiting Chart Analysis</b>",
         showarrow=False,
-        font=dict(family="Newsreader, Georgia, serif", size=24, color="#102a23"),
+        font=dict(family="Newsreader, Georgia, serif", size=22, color="#102a23"),
     )
     fig.add_annotation(
         x=0.5,
-        y=0.44,
+        y=0.42,
         xref="paper",
         yref="paper",
-        text="UPLOAD A TRADINGVIEW SCREENSHOT OR SET A MANUAL OVERRIDE TO RENDER FORECAST",
+        text="UPLOAD A CHART SCREENSHOT OR SET AN OVERRIDE<br>TO RENDER THE 14-PERIOD FORECAST",
         showarrow=False,
-        font=dict(family="IBM Plex Mono, monospace", size=10.5, color="#5a736b"),
+        align="center",
+        font=dict(family="IBM Plex Mono, monospace", size=10, color="#5a736b"),
     )
 
     fig.update_layout(

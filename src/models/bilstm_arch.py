@@ -53,8 +53,9 @@ if TORCH_AVAILABLE:
 
             self.attention = nn.Linear(lstm_out_size, 1)
             self.dropout = nn.Dropout(dropout)
-            self.fc1 = nn.Linear(lstm_out_size, 128)
-            self.fc2 = nn.Linear(128, forecast_horizon)
+            head_hidden = max(32, hidden_size)
+            self.fc1 = nn.Linear(lstm_out_size, head_hidden)
+            self.fc2 = nn.Linear(head_hidden, forecast_horizon)
 
         def forward(self, x: "torch.Tensor") -> "torch.Tensor":
             lstm_out, _ = self.lstm(x)

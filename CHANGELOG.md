@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.5.0] (2026-12-28) — Global Full-History Ingestion, News & Shock Context (`v4_context`), Persistent Memory & Self-Learning Loop
+### Added
+- **Full Listing History & Global Market Coverage (`R1`)**:
+  - Added `MarketDataFetcher.fetch_full_history()` (`period="max"` + `Ticker.history("max")` fallback), split/dividend-safe incremental disk caching (`1e-4` overlap verification), dynamic `currency`/`shortName` metadata, and `EXCHANGE_CLOSE_CUTOFF_UTC` per global exchange suffix (`.NS`, `.BO`, `.L`, `.T`, `.DE`, `.PA`, `.HK`, `.TO`, `.AX`, `.SS`, `.SZ`, `.SW`, `.KS`, `.SI`, crypto, FX, indices).
+  - Added `adaptive_warmup=True` (`60..199` bars) in `TechnicalIndicatorEngine`, short-IPO `quantile_gb` fallback in `PriceTrajectoryForecaster`, trading-day `BDay` vs 24/7 trajectory stepping, and multi-currency formatting (`_format_price`).
+  - Extended `ChartOCREngine` to parse TradingView exchange prefixes (`NSE:`, `BSE:`, `LSE:`, `TSE:`, `XETR:`, `HKEX:`, `TSX:`, `ASX:`) and international/numeric tickers (`7203.T`, `0700.HK`, `RELIANCE.NS`).
+- **Free Multi-Source News & Causal Pre-Archive Shock Context (`R2`)**:
+  - Added `src/data/news_engine.py` (`NewsEngine` + zero-bloat `FinancialLexiconScorer`) ingesting `yfinance`, Google News RSS (with `shortName` resolution), and Yahoo Finance Headline RSS with UTC normalization and future-skew filtering.
+  - Added `src/data/anomaly_detector.py` computing strictly causal (`<= t`) shock features (`Return_ZScore_20`, `Volume_Shock_ZScore_20`, `Gap_Shock` with `Open > 0` guard, `Event_Shock_Score`, `Days_Since_Shock`) and `summarize_historical_shocks()`.
+  - Introduced `FEATURE_SCHEMA_V4 = "v4_context"` (35 features), exchange-aware causal alignment (`published_at <= bar_close_utc`), and bounded post-model `apply_news_sentiment_adjustment()` (`<= ±8%` class mass, `<= ±1.0%` drift).
+- **Persistent SQLite Memory & Gated Self-Learning Loop (`R3`)**:
+  - Added `src/storage/memory_store.py` (`MemoryStore`, SQLite WAL: `schema_meta`, `news_articles`, `predictions`, `prediction_outcomes`, `model_updates`) persisting both `ticker` and `chart_image` predictions with OCR contamination tagging.
+  - Added `src/models/self_learning.py` (`PredictionEvaluator` + `SelfLearningPipeline`) and `scripts/evaluate_and_update.py` for idempotent dual-horizon settlement (`signal_5bar`, `trajectory_14bar`), miss categorization, chronological holdout-isolated error upweighting (`<= 1.25x`), non-regression gates, and atomic `.bak` rollback.
+  - Upgraded Gradio UI (`app.py`, `src/ui/charts.py`, `assets/style.css`) with full-history/memory/news toggles, News & Historical Shock Context card, and **Prediction Memory & Self-Learning** tab.
+- **Controlled Multi-Market Benchmark, Research Report & Promoted Checkpoints (`R4`)**:
+  - Added `scripts/benchmark_models.py` and executed live parity + 7-market (`55,591`-bar) evaluation (`BTC-USD`, `AAPL`, `MSFT`, `RELIANCE.NS`, `AZN.L`, `7203.T`, `SAP.DE`), confirming `gpu_gate_passed=False` (`KEEP_CPU_ONLY`: `random_forest` `0.58` Sharpe vs `gru_compact` `0.55`; `quantile_gb` `0.049592` RMSE vs `bilstm_attention` `0.049931`).
+  - Authored `docs/RESEARCH_AND_ARCHITECTURE.md` and promoted `v4_context` `MULTI_ASSET` `hist_gb` + `quantile_gb` checkpoints (`66.95%` OOS classifier accuracy, `80.36%` OOS interval coverage, `BTC-USD` 5-fold WF Sharpe `+0.29` / PF `1.20` vs prior `-1.49` / `0.38`, 5-market mean Sharpe `0.51`).
+
+### Changed
+- **Lightweight CPU-First Packaging (`requirements.txt`, `pyproject.toml`)**: Bumped version to `0.5.0`, added `gymnasium>=0.29.0`, and moved optional heavy binaries (`xgboost`, `lightgbm`, `vaderSentiment`, `transformers`) out of mandatory core requirements into `pyproject.toml` optional extras (`gboost`, `nlp`).
+
 ## [0.4.0] (2026-12-28) — Sprint 2: Adaptive Timeframes, RL Agent, Multi-Asset Pretraining & E2E Tests
 ### Added
 - **Adaptive Weekly & Monthly Lookbacks (`DATA-201`)**: Enabled `"1mo"` in `SUPPORTED_TIMEFRAMES` and added `INTERVAL_RECOMMENDED_PERIOD` / `get_recommended_period()` in `src/config.py` (`"1wk"` → `"10y"`, `"1mo"` → `"max"`) wired into `app.py` and `scripts/train.py`.

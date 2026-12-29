@@ -15,12 +15,19 @@ Generates 28 engineered columns supporting both schema versions:
 """
 
 import logging
+from typing import Any, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 import ta
 
-from src.config import INDICATOR_PARAMS, get_annualization_factor
+from src.config import (
+    INDICATOR_PARAMS,
+    INTRADAY_MAX_PERIOD,
+    get_annualization_factor,
+    get_exchange_close_cutoff_utc,
+)
+from src.data.anomaly_detector import compute_causal_shock_features
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger("TechnicalIndicators")
@@ -35,14 +42,99 @@ class TechnicalIndicatorEngine:
     """
 
     @staticmethod
+    def _align_causal_news_features(
+        index: pd.Index,
+        interval: str,
+        ticker: str,
+        news_df: Optional[pd.DataFrame],
+        live_as_of: Optional[Any] = None,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Aligns archived/live news sentiment to each bar strictly causally
+        (published_at <= bar_close_utc) within a trailing 7-day exponentially
+        decayed window (half-life ~48h). Returns (News_Sentiment_Score, News_Coverage_Count).
+        """
+        n_bars = len(index)
+        sent_out = np.zeros(n_bars, dtype=float)
+        cov_out = np.zeros(n_bars, dtype=float)
+
+        if (
+            n_bars == 0
+            or news_df is None
+            or news_df.empty
+            or not isinstance(index, pd.DatetimeIndex)
+            or not {"published_at", "sentiment_score"}.issubset(news_df.columns)
+        ):
+            return sent_out, cov_out
+
+        news_work = news_df[["published_at", "sentiment_score"]].copy()
+        news_work["published_at"] = pd.to_datetime(
+            news_work["published_at"], utc=True, errors="coerce"
+        )
+        news_work["sentiment_score"] = pd.to_numeric(
+            news_work["sentiment_score"], errors="coerce"
+        )
+        news_work = news_work.dropna(subset=["published_at", "sentiment_score"])
+        if news_work.empty:
+            return sent_out, cov_out
+
+        news_work = news_work.sort_values("published_at", ascending=True)
+        pub_sec = news_work["published_at"].astype("int64").to_numpy() / 1e9
+        scores = np.clip(news_work["sentiment_score"].to_numpy(dtype=float), -1.0, 1.0)
+
+        clean_interval = str(interval).strip().lower()
+        is_intraday = clean_interval in INTRADAY_MAX_PERIOD
+
+        if is_intraday:
+            idx_utc = (
+                index.tz_localize("UTC")
+                if index.tz is None
+                else index.tz_convert("UTC")
+            )
+            cutoff_secs = idx_utc.astype("int64").to_numpy() / 1e9
+        else:
+            cutoff_hms = get_exchange_close_cutoff_utc(ticker)
+            hh, mm, ss = (int(part) for part in cutoff_hms.split(":"))
+            offset_sec = hh * 3600.0 + mm * 60.0 + ss
+            naive_dates = index.tz_localize(None) if index.tz is not None else index
+            midnight_utc = naive_dates.normalize().tz_localize("UTC")
+            cutoff_secs = (midnight_utc.astype("int64").to_numpy() / 1e9) + offset_sec
+
+        if live_as_of is not None:
+            live_ts = pd.to_datetime(live_as_of, utc=True, errors="coerce")
+            if pd.notna(live_ts):
+                cutoff_secs[-1] = float(live_ts.value) / 1e9
+
+        window_sec = 7.0 * 86400.0
+        for i in range(n_bars):
+            c_sec = float(cutoff_secs[i])
+            left = int(np.searchsorted(pub_sec, c_sec - window_sec, side="left"))
+            right = int(np.searchsorted(pub_sec, c_sec, side="right"))
+            count = right - left
+            if count <= 0:
+                continue
+            age_hours = np.maximum(0.0, (c_sec - pub_sec[left:right]) / 3600.0)
+            weights = np.exp(-age_hours / 48.0)
+            w_sum = float(weights.sum())
+            if w_sum > 0.0:
+                weighted_sent = float(np.dot(scores[left:right], weights) / w_sum)
+                sent_out[i] = float(np.clip(weighted_sent, -1.0, 1.0))
+            cov_out[i] = float(np.log1p(count))
+
+        return sent_out, cov_out
+
+    @staticmethod
     def add_all_indicators(
         df: pd.DataFrame,
         interval: str = "1d",
         ticker: str = "",
+        adaptive_warmup: bool = False,
+        news_df: Optional[pd.DataFrame] = None,
+        live_as_of: Optional[Any] = None,
     ) -> pd.DataFrame:
         """
-        Computes all 28 engineered quantitative columns (supporting both the
-        21-feature ``v1_raw`` and 20-feature ``v2_stationary`` schemas) and returns
+        Computes all engineered quantitative columns (supporting v1_raw [21],
+        v2_stationary [20], v3_regime [28], and v4_context [35] schemas) and returns
         a cleaned DataFrame with warm-up NaN rows removed while **preserving**
         the original DatetimeIndex (or integer index if no DatetimeIndex exists).
 
@@ -61,13 +153,24 @@ class TechnicalIndicatorEngine:
                 f"Missing required OHLC column(s) for technical indicators: {missing_ohlc}"
             )
 
-        if len(df) < 50:
+        min_bars = 60 if adaptive_warmup else 50
+        if len(df) < min_bars:
             logger.warning(
                 f"DataFrame is too small ({len(df)} rows) "
                 "to calculate technical indicators."
             )
             return pd.DataFrame()
 
+        if adaptive_warmup and len(df) < MIN_ROWS_REQUIRED:
+            ema_trend_window = min(MIN_ROWS_REQUIRED, max(35, len(df) // 3))
+            ema50_window = min(50, max(28, ema_trend_window - 7))
+            warmup_mode = f"adaptive_{ema_trend_window}"
+        else:
+            ema_trend_window = MIN_ROWS_REQUIRED
+            ema50_window = 50
+            warmup_mode = f"standard_{MIN_ROWS_REQUIRED}"
+
+        orig_attrs = dict(getattr(df, "attrs", {}) or {})
         data = df.copy()
         if not data.index.is_monotonic_increasing:
             logger.warning(
@@ -87,10 +190,10 @@ class TechnicalIndicatorEngine:
                 close=data["Adj Close"], window=INDICATOR_PARAMS["ema_slow"], fillna=False
             ).ema_indicator()
             data["EMA50"] = ta.trend.EMAIndicator(
-                close=data["Adj Close"], window=50, fillna=False
+                close=data["Adj Close"], window=ema50_window, fillna=False
             ).ema_indicator()
             data["EMA200"] = ta.trend.EMAIndicator(
-                close=data["Adj Close"], window=INDICATOR_PARAMS["ema_trend"], fillna=False
+                close=data["Adj Close"], window=ema_trend_window, fillna=False
             ).ema_indicator()
 
             # ── 2. MACD ──────────────────────────────────────────────────────
@@ -183,6 +286,53 @@ class TechnicalIndicatorEngine:
             safe_close = data["Close"].replace(0, np.nan)
             data["ATR_norm"] = atr / safe_close
 
+            # ── 10b. Orthogonal v3_regime features (zero lookahead) ──────────
+            adx_ind = ta.trend.ADXIndicator(
+                high=data["High"],
+                low=data["Low"],
+                close=data["Close"],
+                window=14,
+                fillna=False,
+            )
+            data["ADX"] = adx_ind.adx().fillna(0.0)
+            data["ADX_diff"] = data["ADX"].diff(5).fillna(0.0)
+            data["DI_diff"] = (adx_ind.adx_pos() - adx_ind.adx_neg()).fillna(0.0)
+
+            # Volatility-of-volatility highlights sudden regime transitions
+            data["Vol_of_Vol"] = data["RealizedVol"].rolling(window=20).std().fillna(0.0)
+
+            # Variance ratio (> 1 trending, < 1 mean-reverting) on log returns
+            var_1 = data["LogReturn"].rolling(window=20).var()
+            lr_5 = data["LogReturn"].rolling(window=5).sum()
+            var_5 = lr_5.rolling(window=20).var()
+            data["Variance_Ratio_20"] = np.where(
+                var_1 > 1e-12,
+                (var_5 / (5.0 * var_1)).clip(0.0, 5.0),
+                1.0,
+            )
+
+            # Relative volume ratio (1.0 neutral fallback on zero-volume CFDs)
+            vol_ma20 = volume.rolling(window=20).mean()
+            data["Vol_Ratio_20"] = np.where(
+                vol_ma20 > 0,
+                (volume / vol_ma20).clip(0.0, 10.0),
+                1.0,
+            )
+
+            # Candle structure: body conviction and upper/lower wick imbalance
+            candle_range = (data["High"] - data["Low"]).replace(0, np.nan)
+            if "Open" in data.columns:
+                open_px = data["Open"]
+            else:
+                open_px = data["Close"].shift(1).fillna(data["Close"])
+            body = data["Close"] - open_px
+            upper_wick = data["High"] - np.maximum(data["Close"], open_px)
+            lower_wick = np.minimum(data["Close"], open_px) - data["Low"]
+            data["Candle_Body_Ratio"] = (body / candle_range).fillna(0.0).clip(-1.0, 1.0)
+            data["Wick_Imbalance"] = (
+                ((lower_wick - upper_wick) / candle_range).fillna(0.0).clip(-1.0, 1.0)
+            )
+
             # ── 11. Cyclical Date Features ───────────────────────────────────
             if isinstance(data.index, pd.DatetimeIndex):
                 dow = data.index.dayofweek.astype(float)
@@ -207,6 +357,21 @@ class TechnicalIndicatorEngine:
                 for col in ["DayOfWeek_sin", "DayOfWeek_cos", "Month_sin", "Month_cos"]:
                     data[col] = 0.0
 
+            # ── 11b. Causal v4_context Shock & News Features ─────────────────
+            shock_df = compute_causal_shock_features(data)
+            for col in shock_df.columns:
+                data[col] = shock_df[col]
+
+            news_sent, news_cov = TechnicalIndicatorEngine._align_causal_news_features(
+                index=data.index,
+                interval=interval,
+                ticker=ticker,
+                news_df=news_df,
+                live_as_of=live_as_of,
+            )
+            data["News_Sentiment_Score"] = news_sent
+            data["News_Coverage_Count"] = news_cov
+
             # ── 12. Clean warm-up NaN rows while PRESERVING index ────────────
             clean_data = data.replace([np.inf, -np.inf], np.nan).dropna()
 
@@ -216,6 +381,9 @@ class TechnicalIndicatorEngine:
                     f"(input had {len(df)} rows; EMA200 requires ≥ {MIN_ROWS_REQUIRED})."
                 )
                 return pd.DataFrame()
+
+            clean_data.attrs.update(orig_attrs)
+            clean_data.attrs["warmup_mode"] = warmup_mode
 
             logger.info(
                 f"Feature Engineering Complete. Shape after cleaning: {clean_data.shape}"

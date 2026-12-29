@@ -457,3 +457,43 @@ def test_eval_ocr_summary_fields_and_min_accuracy_exit(tmp_path):
         "scripts.eval_ocr.evaluate_charts", return_value=report
     ), patch("sys.argv", ["eval_ocr.py", "--cpu", "--no-download", "--min-accuracy", "30.0"]):
         eval_ocr.main()
+
+
+def test_parse_ticker_international_exchange_prefixes_and_alphanumeric_suffixes(ocr_engine_cpu):
+    """Recognizes TradingView exchange prefixes and explicit international suffixes before generic US symbols."""
+    prefix_cases = [
+        (["NSE:RELIANCE", "1D", "2850.50"], "RELIANCE.NS"),
+        (["BSE:TCS", "1D", "4100.00"], "TCS.BO"),
+        (["LSE:AZN", "1D", "12000.00"], "AZN.L"),
+        (["TSE:7203", "1D", "2950.00"], "7203.T"),
+        (["XETR:SAP", "1D", "210.40"], "SAP.DE"),
+        (["HKEX:0700", "1D", "390.20"], "0700.HK"),
+        (["TSX:RY", "1D", "150.10"], "RY.TO"),
+        (["ASX:BHP", "1D", "44.50"], "BHP.AX"),
+        (["TSE: 7203", "1D"], "7203.T"),
+    ]
+    for tokens, expected in prefix_cases:
+        ticker, conf = ocr_engine_cpu.parse_ticker(tokens)
+        assert ticker == expected
+        assert conf == pytest.approx(0.90)
+
+    suffix_cases = [
+        (["7203.T", "1D", "2950.00"], "7203.T"),
+        (["0700.HK", "1D", "390.20"], "0700.HK"),
+        (["RELIANCE.NS", "NSE", "1D", "2850.50"], "RELIANCE.NS"),
+        (["AZN.L", "LSE", "1D", "12000.00"], "AZN.L"),
+        (["SAP.DE", "XETR", "1D", "210.40"], "SAP.DE"),
+        (["MC.PA", "1D", "720.00"], "MC.PA"),
+        (["600519.SS", "1D", "1500.00"], "600519.SS"),
+        (["005930.KS", "1D", "70000"], "005930.KS"),
+    ]
+    for tokens, expected in suffix_cases:
+        ticker, conf = ocr_engine_cpu.parse_ticker(tokens)
+        assert ticker == expected
+        assert conf == pytest.approx(0.90)
+
+    # Bare exchange names without symbol must not be parsed as tickers
+    bare_ticker, bare_conf = ocr_engine_cpu.parse_ticker(["NSE", "BSE", "LSE", "TSE", "XETR", "HKEX", "TSX", "ASX"])
+    assert bare_conf == 0.0
+    assert bare_ticker == "BTC-USD"
+

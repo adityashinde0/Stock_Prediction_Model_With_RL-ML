@@ -54,7 +54,26 @@ _IGNORE_WORDS = {
     "TESLA", "INTERNATIONAL", "BUSINESS", "MACHINES", "CORPORATION", "ON", "THE",
     "AND", "FOR", "WITH", "FROM", "US", "OZ", "PER", "DAY", "WEEK", "MONTH",
     "YEAR", "YTD", "ALL", "EDT", "EST", "PST", "GMT",
+    "NSE", "BSE", "LSE", "TSE", "XETR", "HKEX", "TSX", "ASX",
 }
+
+_EXCHANGE_PREFIX_TO_SUFFIX: Dict[str, str] = {
+    "NSE": ".NS",
+    "BSE": ".BO",
+    "LSE": ".L",
+    "TSE": ".T",
+    "XETR": ".DE",
+    "HKEX": ".HK",
+    "TSX": ".TO",
+    "ASX": ".AX",
+}
+
+_INTL_SUFFIX_RE = re.compile(
+    r"\b([A-Z0-9]{1,12}\.(?:NS|BO|L|T|DE|PA|HK|TO|AX|SS|SZ|SW|KS|SI))\b"
+)
+_EXCHANGE_PREFIX_RE = re.compile(
+    r"\b(NSE|BSE|LSE|TSE|XETR|HKEX|TSX|ASX)\s*:\s*([A-Z0-9]{1,12})\b"
+)
 
 
 class ChartOCREngine:
@@ -249,6 +268,16 @@ class ChartOCREngine:
             pattern = rf"\b{re.escape(key)}\b"
             if re.search(pattern, combined_text):
                 return val, 0.95
+
+        # 1b. TradingView international exchange prefixes (e.g. NSE:RELIANCE, TSE:7203, XETR:SAP)
+        for exch, sym in _EXCHANGE_PREFIX_RE.findall(combined_text):
+            if sym not in _IGNORE_WORDS:
+                return f"{sym}{_EXCHANGE_PREFIX_TO_SUFFIX[exch]}", 0.90
+
+        # 1c. Explicit alphanumeric suffixed international symbols (e.g. 7203.T, 0700.HK, RELIANCE.NS)
+        intl_matches = _INTL_SUFFIX_RE.findall(combined_text)
+        if intl_matches:
+            return intl_matches[0], 0.90
 
         # Normalize slashed/hyphenated pairs for alias lookup (e.g. XAU/USD -> XAUUSD)
         pair_matches = re.findall(r"\b([A-Z]{2,6})\s*[/\-]\s*([A-Z]{2,5})\b", combined_text)

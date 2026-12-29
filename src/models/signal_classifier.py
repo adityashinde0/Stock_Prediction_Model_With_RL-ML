@@ -11,8 +11,8 @@ from typing import Any, Dict, List, Optional
 
 import numpy as np
 import pandas as pd
-from sklearn.ensemble import RandomForestClassifier
-from sklearn.metrics import accuracy_score, classification_report
+from sklearn.ensemble import HistGradientBoostingClassifier, RandomForestClassifier
+from sklearn.metrics import accuracy_score, balanced_accuracy_score, classification_report, log_loss
 
 from src.config import FEATURE_SCHEMA_V1, MODELS_DIR, SIGNAL_LABELS, get_feature_cols
 from src.models._integrity import (
@@ -52,15 +52,184 @@ class SignalClassifier:
         self,
         model_path: Optional[Path] = None,
         feature_schema: str = FEATURE_SCHEMA_V1,
+        labeling_mode: str = "quantile",
+        tp_atr_mult: float = 1.5,
+        sl_atr_mult: float = 1.5,
+        backend: str = "auto",
+        calibrate: bool = False,
+        min_confidence_pct: float = 0.0,
+        min_edge_pct: float = 0.0,
     ):
+        if labeling_mode not in ("quantile", "triple_barrier"):
+            raise ValueError(
+                f"Unsupported labeling_mode '{labeling_mode}'. Expected 'quantile' or 'triple_barrier'."
+            )
+        if backend not in ("auto", "xgboost", "hist_gb", "random_forest"):
+            raise ValueError(
+                f"Unsupported backend '{backend}'. Expected 'auto', 'xgboost', 'hist_gb', or 'random_forest'."
+            )
         self.model_path = Path(model_path) if model_path is not None else (MODELS_DIR / "signal_classifier.pkl")
         self.feature_schema = feature_schema
         self.feature_cols: List[str] = get_feature_cols(feature_schema)
+        self.labeling_mode = labeling_mode
+        self.tp_atr_mult = float(tp_atr_mult)
+        self.sl_atr_mult = float(sl_atr_mult)
+        self.backend = backend
+        self.calibrate = bool(calibrate)
+        self.min_confidence_pct = float(min_confidence_pct)
+        self.min_edge_pct = float(min_edge_pct)
+        self._temperature: float = 1.0
         self.model: Optional[Any] = None
         self.metadata: Dict[str, Any] = {}
         # Maps contiguous encoded labels (used by XGBoost when classes are missing) <-> original 0..4 labels
         self._label_to_encoded: Optional[Dict[int, int]] = None
         self._encoded_to_label: Optional[Dict[int, int]] = None
+
+    @staticmethod
+    def compute_sample_weights(n_samples: int, forward_periods: int = 5) -> np.ndarray:
+        """
+        Computes horizon-overlap uniqueness weights normalized to mean 1.0.
+        Bars whose forward label windows overlap heavily with neighbors receive
+        slightly lower weight, curbing overfitting on autocorrelated streaks.
+        """
+        if n_samples <= 0:
+            return np.array([], dtype=np.float64)
+        h = max(1, int(forward_periods))
+        concurrency = np.zeros(n_samples, dtype=np.float64)
+        for i in range(n_samples):
+            end = min(n_samples, i + h)
+            concurrency[i:end] += 1.0
+        inv = np.where(concurrency > 0, 1.0 / concurrency, 1.0)
+        mean_w = float(np.mean(inv))
+        return inv / mean_w if mean_w > 0 else np.ones(n_samples, dtype=np.float64)
+
+    @staticmethod
+    def compute_triple_barrier_labels(
+        df: pd.DataFrame,
+        forward_periods: int = 5,
+        tp_atr_mult: float = 1.5,
+        sl_atr_mult: float = 1.5,
+    ) -> pd.Series:
+        """
+        Volatility-scaled triple-barrier labeling mapped onto 5 SIGNAL_LABELS classes:
+          - Upper TP barrier hit first  -> 4 (STRONG BUY)
+          - Lower SL barrier hit first  -> 0 (STRONG SELL)
+          - Vertical horizon expired    -> 3 (BUY) / 1 (SELL) if beyond ±0.5*vol else 2 (NEUTRAL)
+        Uses High/Low when present, otherwise falls back to Adj Close.
+        Trailing `forward_periods` bars are NaN (zero lookahead).
+        """
+        closes = df["Adj Close"].to_numpy(dtype=np.float64, copy=False)
+        highs = (
+            df["High"].to_numpy(dtype=np.float64, copy=False)
+            if "High" in df.columns
+            else closes
+        )
+        lows = (
+            df["Low"].to_numpy(dtype=np.float64, copy=False)
+            if "Low" in df.columns
+            else closes
+        )
+        if "ATR_norm" in df.columns:
+            atr_norm = df["ATR_norm"].to_numpy(dtype=np.float64, copy=False)
+        else:
+            pct_std = pd.Series(closes).pct_change().rolling(14).std().fillna(0.01).to_numpy()
+            atr_norm = pct_std
+
+        n = len(closes)
+        labels = np.full(n, np.nan, dtype=np.float64)
+        h = max(1, int(forward_periods))
+
+        for i in range(n - h):
+            entry = closes[i]
+            if not np.isfinite(entry) or entry <= 0:
+                continue
+            vol = float(atr_norm[i]) if np.isfinite(atr_norm[i]) and atr_norm[i] > 0 else 0.01
+            vol = max(vol, 0.002)
+            upper = entry * (1.0 + tp_atr_mult * vol)
+            lower = entry * (1.0 - sl_atr_mult * vol)
+
+            hit = None
+            for step in range(1, h + 1):
+                hi = highs[i + step]
+                lo = lows[i + step]
+                hit_up = np.isfinite(hi) and hi >= upper
+                hit_dn = np.isfinite(lo) and lo <= lower
+                if hit_up and hit_dn:
+                    # Ambiguous intra-bar touch: resolve conservatively using close direction
+                    term = closes[i + step]
+                    hit = 4 if term > entry else (0 if term < entry else 2)
+                    break
+                if hit_up:
+                    hit = 4
+                    break
+                if hit_dn:
+                    hit = 0
+                    break
+
+            if hit is not None:
+                labels[i] = float(hit)
+            else:
+                end_px = closes[i + h]
+                if not np.isfinite(end_px) or end_px <= 0:
+                    continue
+                ret = (end_px - entry) / entry
+                if ret > 0.5 * vol:
+                    labels[i] = 3.0
+                elif ret < -0.5 * vol:
+                    labels[i] = 1.0
+                else:
+                    labels[i] = 2.0
+
+        return pd.Series(labels, index=df.index, name="Target")
+
+    @staticmethod
+    def _apply_temperature(probs: np.ndarray, temperature: float) -> np.ndarray:
+        """Applies temperature scaling to probability rows safely."""
+        t = max(0.25, min(float(temperature), 5.0))
+        if abs(t - 1.0) < 1e-6:
+            return probs
+        clipped = np.clip(probs, 1e-7, 1.0)
+        log_p = np.log(clipped) / t
+        log_p = log_p - np.max(log_p, axis=-1, keepdims=True)
+        exp_p = np.exp(log_p)
+        return exp_p / np.sum(exp_p, axis=-1, keepdims=True)
+
+    @classmethod
+    def _fit_temperature(cls, probs: np.ndarray, y_true_encoded: np.ndarray) -> float:
+        """Fits scalar temperature T minimizing NLL on a held-out chronological slice."""
+        if len(probs) < 10 or len(np.unique(y_true_encoded)) < 2:
+            return 1.0
+        n_classes = probs.shape[1]
+        best_t = 1.0
+        best_nll = float("inf")
+        for t in (0.5, 0.75, 1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 4.0):
+            cal = cls._apply_temperature(probs, t)
+            try:
+                nll = float(log_loss(y_true_encoded, cal, labels=list(range(n_classes))))
+            except Exception:
+                continue
+            if np.isfinite(nll) and nll < best_nll:
+                best_nll = nll
+                best_t = t
+        return best_t
+
+    def _apply_abstention_gate(self, pred_class: int, aligned_probs: Dict[str, float]) -> int:
+        """
+        Converts low-conviction directional predictions into NEUTRAL / HOLD (2)
+        when confidence or directional probability margin is below configured thresholds.
+        """
+        if pred_class == 2:
+            return 2
+        if self.min_confidence_pct > 0.0:
+            max_prob = max(aligned_probs.values()) if aligned_probs else 0.0
+            if max_prob < self.min_confidence_pct:
+                return 2
+        if self.min_edge_pct > 0.0:
+            bullish = aligned_probs.get("BUY", 0.0) + aligned_probs.get("STRONG BUY", 0.0)
+            bearish = aligned_probs.get("SELL", 0.0) + aligned_probs.get("STRONG SELL", 0.0)
+            if abs(bullish - bearish) < self.min_edge_pct:
+                return 2
+        return pred_class
 
     @staticmethod
     def compute_quantiles(forward_returns: pd.Series) -> Dict[str, float]:
@@ -158,6 +327,7 @@ class SignalClassifier:
         ticker: str = "",
         interval: str = "1d",
         save: bool = True,
+        extra_sample_weights: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """
         Trains the classifier chronologically on historical feature vectors.
@@ -173,10 +343,30 @@ class SignalClassifier:
 
         self._validate_features(df, context="SignalClassifier.train", allow_nan=True)
 
-        # Compute forward returns first, drop trailing/warm-up NaNs while preserving index
+        # Compute forward returns (and optional triple-barrier labels), drop NaNs preserving index
         raw = df.copy()
+        if extra_sample_weights is not None:
+            if isinstance(extra_sample_weights, pd.Series):
+                ew_arr = extra_sample_weights.reindex(raw.index).fillna(1.0).to_numpy(dtype=np.float64)
+            else:
+                ew_arr = np.asarray(extra_sample_weights, dtype=np.float64)
+                if len(ew_arr) != len(raw):
+                    raise ValueError(
+                        f"extra_sample_weights length ({len(ew_arr)}) must match df length ({len(raw)})."
+                    )
+            raw["_extra_weight"] = ew_arr
+
         raw["Forward_Return"] = raw["Adj Close"].shift(-forward_periods) / raw["Adj Close"] - 1.0
-        raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
+        if self.labeling_mode == "triple_barrier":
+            raw["Barrier_Target"] = self.compute_triple_barrier_labels(
+                raw,
+                forward_periods=forward_periods,
+                tp_atr_mult=self.tp_atr_mult,
+                sl_atr_mult=self.sl_atr_mult,
+            )
+            raw = raw.dropna(subset=["Forward_Return", "Barrier_Target"] + self.feature_cols)
+        else:
+            raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
 
         if len(raw) < 20:
             raise ValueError(f"Too few labeled rows ({len(raw)}) to train SignalClassifier.")
@@ -194,6 +384,13 @@ class SignalClassifier:
         )
         train_df = raw.iloc[:safe_train_end].copy()
         test_df = raw.iloc[split_idx:].copy()
+        train_extra_w = (
+            train_df.pop("_extra_weight").to_numpy(dtype=np.float64)
+            if "_extra_weight" in train_df.columns
+            else None
+        )
+        if "_extra_weight" in test_df.columns:
+            test_df.pop("_extra_weight")
         return self._fit_from_splits(
             train_df=train_df,
             test_df=test_df,
@@ -201,6 +398,7 @@ class SignalClassifier:
             ticker=ticker or "UNKNOWN",
             interval=interval,
             save=save,
+            extra_sample_weights=train_extra_w,
         )
 
     def train_multi_asset(
@@ -210,6 +408,7 @@ class SignalClassifier:
         interval: str = "1d",
         train_ratio: float = 0.8,
         save: bool = True,
+        extra_weights_by_ticker: Optional[Dict[str, np.ndarray]] = None,
     ) -> Dict[str, Any]:
         """
         Trains a single scale-invariant classifier across multiple assets without
@@ -223,6 +422,7 @@ class SignalClassifier:
 
         train_parts: List[pd.DataFrame] = []
         test_parts: List[pd.DataFrame] = []
+        extra_weight_parts: List[np.ndarray] = []
         included_assets: List[str] = []
 
         for sym, df in frames_by_ticker.items():
@@ -232,8 +432,31 @@ class SignalClassifier:
             self._validate_features(ordered, context=f"SignalClassifier.train_multi_asset[{sym}]", allow_nan=True)
 
             raw = ordered.copy()
+            sym_weights = (extra_weights_by_ticker or {}).get(sym)
+            if sym_weights is not None:
+                if isinstance(sym_weights, pd.Series):
+                    ew_arr = sym_weights.reindex(raw.index).fillna(1.0).to_numpy(dtype=np.float64)
+                else:
+                    ew_arr = np.asarray(sym_weights, dtype=np.float64)
+                    if len(ew_arr) != len(raw):
+                        raise ValueError(
+                            f"extra_weights_by_ticker[{sym}] length ({len(ew_arr)}) != df length ({len(raw)})."
+                        )
+                raw["_extra_weight"] = ew_arr
+            elif extra_weights_by_ticker is not None:
+                raw["_extra_weight"] = np.ones(len(raw), dtype=np.float64)
+
             raw["Forward_Return"] = raw["Adj Close"].shift(-forward_periods) / raw["Adj Close"] - 1.0
-            raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
+            if self.labeling_mode == "triple_barrier":
+                raw["Barrier_Target"] = self.compute_triple_barrier_labels(
+                    raw,
+                    forward_periods=forward_periods,
+                    tp_atr_mult=self.tp_atr_mult,
+                    sl_atr_mult=self.sl_atr_mult,
+                )
+                raw = raw.dropna(subset=["Forward_Return", "Barrier_Target"] + self.feature_cols)
+            else:
+                raw = raw.dropna(subset=["Forward_Return"] + self.feature_cols)
             if len(raw) < 20:
                 continue
             if not np.isfinite(raw["Forward_Return"].to_numpy(dtype=np.float64, copy=False)).all():
@@ -245,8 +468,13 @@ class SignalClassifier:
                 if split_idx > forward_periods + 15
                 else split_idx
             )
-            train_parts.append(raw.iloc[:safe_train_end].copy())
-            test_parts.append(raw.iloc[split_idx:].copy())
+            tr_part = raw.iloc[:safe_train_end].copy()
+            te_part = raw.iloc[split_idx:].copy()
+            if "_extra_weight" in tr_part.columns:
+                extra_weight_parts.append(tr_part.pop("_extra_weight").to_numpy(dtype=np.float64))
+                te_part.pop("_extra_weight", None)
+            train_parts.append(tr_part)
+            test_parts.append(te_part)
             included_assets.append(sym)
 
         if not train_parts or not test_parts:
@@ -254,6 +482,9 @@ class SignalClassifier:
 
         train_df = pd.concat(train_parts, axis=0, ignore_index=True)
         test_df = pd.concat(test_parts, axis=0, ignore_index=True)
+        pooled_extra_w = (
+            np.concatenate(extra_weight_parts, axis=0) if extra_weight_parts else None
+        )
         result = self._fit_from_splits(
             train_df=train_df,
             test_df=test_df,
@@ -261,6 +492,7 @@ class SignalClassifier:
             ticker="MULTI_ASSET",
             interval=interval,
             save=False,
+            extra_sample_weights=pooled_extra_w,
         )
         self.metadata["trained_assets"] = included_assets
         if save:
@@ -275,27 +507,45 @@ class SignalClassifier:
         ticker: str,
         interval: str,
         save: bool,
+        extra_sample_weights: Optional[np.ndarray] = None,
     ) -> Dict[str, Any]:
         """Fits model and quantile thresholds strictly on ``train_df``, evaluates on ``test_df``."""
         quantiles = self.compute_quantiles(train_df["Forward_Return"])
-        # Apply train quantiles to both splits (using precomputed Forward_Return directly)
-        q15, q40, q60, q85 = quantiles["q15"], quantiles["q40"], quantiles["q60"], quantiles["q85"]
+        if self.labeling_mode == "triple_barrier" and "Barrier_Target" in train_df.columns:
+            train_y = train_df["Barrier_Target"].astype(int)
+            test_y = test_df["Barrier_Target"].astype(int)
+        else:
+            # Apply train quantiles to both splits (using precomputed Forward_Return directly)
+            q15, q40, q60, q85 = quantiles["q15"], quantiles["q40"], quantiles["q60"], quantiles["q85"]
 
-        def _bin(ret: float) -> int:
-            if ret <= q15:
-                return 0
-            if ret <= q40:
-                return 1
-            if ret <= q60:
-                return 2
-            if ret <= q85:
-                return 3
-            return 4
+            def _bin(ret: float) -> int:
+                if ret <= q15:
+                    return 0
+                if ret <= q40:
+                    return 1
+                if ret <= q60:
+                    return 2
+                if ret <= q85:
+                    return 3
+                return 4
 
-        train_y = train_df["Forward_Return"].apply(_bin).astype(int)
-        test_y = test_df["Forward_Return"].apply(_bin).astype(int)
+            train_y = train_df["Forward_Return"].apply(_bin).astype(int)
+            test_y = test_df["Forward_Return"].apply(_bin).astype(int)
+
         X_train = train_df[self.feature_cols]
         X_test = test_df[self.feature_cols]
+        sample_weights = self.compute_sample_weights(len(X_train), forward_periods=forward_periods)
+        if extra_sample_weights is not None:
+            ew = np.asarray(extra_sample_weights, dtype=np.float64)
+            if len(ew) != len(X_train):
+                raise ValueError(
+                    f"extra_sample_weights length ({len(ew)}) must match train_df length ({len(X_train)})."
+                )
+            ew = np.where(np.isfinite(ew) & (ew > 0.0), ew, 1.0)
+            sample_weights = np.clip(sample_weights * ew, 0.5, 1.5)
+            mean_w = float(np.mean(sample_weights))
+            if mean_w > 0.0:
+                sample_weights = sample_weights / mean_w
 
         unique_classes = sorted(train_y.unique().tolist())
         expected_classes = [0, 1, 2, 3, 4]
@@ -308,40 +558,120 @@ class SignalClassifier:
             self._encoded_to_label = None
             y_train_fit = train_y
 
-        if XGBOOST_AVAILABLE:
+        # Optional chronological calibration tail carved out strictly from end of training split
+        X_fit, y_fit, w_fit = X_train, y_train_fit, sample_weights
+        X_cal, y_cal = None, None
+        if self.calibrate and len(X_train) >= 80:
+            cal_size = max(20, int(len(X_train) * 0.15))
+            fit_end = max(30, len(X_train) - cal_size - forward_periods)
+            if fit_end >= 30 and (len(X_train) - (fit_end + forward_periods)) >= 15:
+                cal_start = fit_end + forward_periods
+                X_fit = X_train.iloc[:fit_end]
+                y_fit = y_train_fit.iloc[:fit_end]
+                w_fit = sample_weights[:fit_end]
+                X_cal = X_train.iloc[cal_start:]
+                y_cal = y_train_fit.iloc[cal_start:]
+                # Ensure calibration slice covers only classes present in y_fit
+                fit_classes = set(y_fit.unique().tolist())
+                if len(fit_classes) < len(unique_classes):
+                    X_fit, y_fit, w_fit = X_train, y_train_fit, sample_weights
+                    X_cal, y_cal = None, None
+
+        use_backend = self.backend
+        if use_backend == "auto":
+            use_backend = "xgboost" if XGBOOST_AVAILABLE else "hist_gb"
+        elif use_backend == "xgboost" and not XGBOOST_AVAILABLE:
+            logger.warning("XGBoost requested but unavailable; falling back to hist_gb.")
+            use_backend = "hist_gb"
+
+        if use_backend == "xgboost":
             logger.info("Training XGBoost Classifier...")
             model_type = "xgboost"
             self.model = XGBClassifier(
-                n_estimators=150,
-                max_depth=5,
-                learning_rate=0.05,
+                n_estimators=180,
+                max_depth=4,
+                learning_rate=0.04,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                reg_lambda=1.5,
                 random_state=42,
                 eval_metric="mlogloss",
             )
+            self.model.fit(X_fit, y_fit, sample_weight=w_fit)
+        elif use_backend == "hist_gb":
+            logger.info("Training Regularized HistGradientBoosting Classifier...")
+            model_type = "hist_gb"
+            self.model = HistGradientBoostingClassifier(
+                max_iter=180,
+                max_depth=4,
+                learning_rate=0.04,
+                min_samples_leaf=min(20, max(5, len(X_fit) // 12)),
+                l2_regularization=1.0,
+                random_state=42,
+            )
+            self.model.fit(X_fit, y_fit, sample_weight=w_fit)
         else:
-            logger.info("XGBoost unavailable. Training RandomForest Classifier...")
+            logger.info("Training RandomForest Classifier...")
             model_type = "random_forest"
             self.model = RandomForestClassifier(
                 n_estimators=150,
                 max_depth=8,
+                min_samples_leaf=max(2, min(8, len(X_fit) // 40)),
                 random_state=42,
                 n_jobs=1,
             )
+            self.model.fit(X_fit, y_fit, sample_weight=w_fit)
 
-        self.model.fit(X_train, y_train_fit)
+        # Fit temperature scaling on held-out chronological calibration slice
+        self._temperature = 1.0
+        if X_cal is not None and y_cal is not None:
+            cal_probs = self.model.predict_proba(X_cal)
+            self._temperature = self._fit_temperature(cal_probs, y_cal.to_numpy(dtype=int))
 
         # Evaluate on strictly out-of-sample chronological holdout split
-        raw_preds = self.model.predict(X_test)
+        raw_probs_test = self.model.predict_proba(X_test)
+        cal_probs_test = self._apply_temperature(raw_probs_test, self._temperature)
+        classes_arr = np.asarray(getattr(self.model, "classes_", range(cal_probs_test.shape[1])))
+        raw_preds = classes_arr[np.argmax(cal_probs_test, axis=1)]
         preds = np.array([self._decode_class(int(p)) for p in raw_preds])
         acc = float(accuracy_score(test_y, preds))
+        bal_acc = float(balanced_accuracy_score(test_y, preds))
         report = classification_report(test_y, preds, output_dict=True, zero_division=0)
+
+        oos_ll: Optional[float] = None
+        try:
+            encoded_test_y = (
+                test_y.map(self._label_to_encoded).dropna().astype(int)
+                if self._label_to_encoded is not None
+                else test_y
+            )
+            if len(encoded_test_y) == len(test_y):
+                oos_ll = round(
+                    float(
+                        log_loss(
+                            encoded_test_y,
+                            cal_probs_test,
+                            labels=list(range(cal_probs_test.shape[1])),
+                        )
+                    ),
+                    4,
+                )
+        except Exception:
+            oos_ll = None
 
         self.metadata = {
             "model_type": model_type,
             "feature_schema": self.feature_schema,
+            "labeling_mode": self.labeling_mode,
+            "calibrated": self.calibrate and (X_cal is not None),
+            "temperature": round(self._temperature, 4),
+            "min_confidence_pct": self.min_confidence_pct,
+            "min_edge_pct": self.min_edge_pct,
             "trained_ticker": ticker or "UNKNOWN",
             "trained_interval": interval,
             "oos_accuracy": round(acc, 4),
+            "oos_balanced_accuracy": round(bal_acc, 4),
+            "oos_log_loss": oos_ll,
             "forward_periods": forward_periods,
             "quantiles": quantiles,
             "n_train": len(X_train),
@@ -349,7 +679,8 @@ class SignalClassifier:
         }
 
         logger.info(
-            f"Model Training Complete ({model_type}) | Out-of-Sample Accuracy: {acc:.2%}"
+            f"Model Training Complete ({model_type} | {self.labeling_mode}) | "
+            f"OOS Acc: {acc:.2%} | Bal Acc: {bal_acc:.2%} | Temp: {self._temperature:.2f}"
         )
 
         if save:
@@ -366,6 +697,10 @@ class SignalClassifier:
             "metadata": self.metadata,
             "label_to_encoded": self._label_to_encoded,
             "encoded_to_label": self._encoded_to_label,
+            "temperature": self._temperature,
+            "labeling_mode": self.labeling_mode,
+            "min_confidence_pct": self.min_confidence_pct,
+            "min_edge_pct": self.min_edge_pct,
         }
         with open(self.model_path, "wb") as f:
             pickle.dump(payload, f)
@@ -398,6 +733,16 @@ class SignalClassifier:
             self.feature_schema = loaded_schema
             self._label_to_encoded = data.get("label_to_encoded")
             self._encoded_to_label = data.get("encoded_to_label")
+            self._temperature = float(data.get("temperature", loaded_metadata.get("temperature", 1.0)))
+            self.labeling_mode = str(
+                data.get("labeling_mode", loaded_metadata.get("labeling_mode", "quantile"))
+            )
+            self.min_confidence_pct = float(
+                data.get("min_confidence_pct", loaded_metadata.get("min_confidence_pct", self.min_confidence_pct))
+            )
+            self.min_edge_pct = float(
+                data.get("min_edge_pct", loaded_metadata.get("min_edge_pct", self.min_edge_pct))
+            )
             logger.info("Model loaded successfully from disk.")
             return True
         except Exception as e:
@@ -419,13 +764,23 @@ class SignalClassifier:
 
         self._validate_features(df, context="SignalClassifier.predict_series", allow_nan=False)
 
-        raw_preds = self.model.predict(df[self.feature_cols])
-        decoded = [self._decode_class(int(p)) for p in raw_preds]
+        raw_probs = self.model.predict_proba(df[self.feature_cols])
+        cal_probs = self._apply_temperature(raw_probs, self._temperature)
+        classes_arr = np.asarray(getattr(self.model, "classes_", range(cal_probs.shape[1])))
+        decoded: List[int] = []
+        for row_probs in cal_probs:
+            raw_pred = int(classes_arr[int(np.argmax(row_probs))])
+            pred_class = self._decode_class(raw_pred)
+            if self.min_confidence_pct > 0.0 or self.min_edge_pct > 0.0:
+                aligned = self._align_probabilities(row_probs)
+                pred_class = self._apply_abstention_gate(pred_class, aligned)
+            decoded.append(pred_class)
         return pd.Series(decoded, index=df.index, name="Signal")
 
     def predict_signal(self, df: pd.DataFrame) -> Dict[str, Any]:
         """
-        Predicts the trading signal and confidence score for the latest market timestamp.
+        Predicts the trading signal and calibrated confidence score for the latest market timestamp.
+        Applies optional confidence/edge abstention gating to avoid low-conviction whipsaw trades.
         """
         if df is None or df.empty:
             raise ValueError("Cannot predict signal on an empty DataFrame.")
@@ -439,9 +794,13 @@ class SignalClassifier:
 
         latest_features = df[self.feature_cols].iloc[[-1]]
 
-        raw_pred = int(self.model.predict(latest_features)[0])
+        raw_probs = self.model.predict_proba(latest_features)
+        probs = self._apply_temperature(raw_probs, self._temperature)[0]
+        classes_arr = np.asarray(getattr(self.model, "classes_", range(len(probs))))
+        raw_pred = int(classes_arr[int(np.argmax(probs))])
         pred_class = self._decode_class(raw_pred)
-        probs = self.model.predict_proba(latest_features)[0]
+        aligned_probs = self._align_probabilities(probs)
+        pred_class = self._apply_abstention_gate(pred_class, aligned_probs)
         confidence = float(np.max(probs)) * 100.0
         signal_label = SIGNAL_LABELS.get(pred_class, "NEUTRAL / HOLD")
 
@@ -449,7 +808,98 @@ class SignalClassifier:
             "signal_class": pred_class,
             "signal_label": signal_label,
             "confidence_score": round(confidence, 2),
-            "class_probabilities": self._align_probabilities(probs),
+            "class_probabilities": aligned_probs,
+        }
+
+    def evaluate_on_df(
+        self,
+        test_df: pd.DataFrame,
+        forward_periods: int = 5,
+        interval: str = "1d",
+        ticker: str = "",
+        slippage: float = 0.0005,
+        execution: str = "next_open",
+    ) -> Dict[str, Any]:
+        """
+        Evaluates an already-loaded/trained classifier checkpoint on a strict
+        chronological holdout DataFrame without retraining.
+        """
+        if self.model is None:
+            raise RuntimeError("SignalClassifier is not trained or loaded.")
+        if test_df is None or test_df.empty:
+            raise ValueError("Cannot evaluate SignalClassifier on an empty DataFrame.")
+
+        from src.backtester.metrics import StrategyBacktester
+
+        work = test_df.sort_index() if not test_df.index.is_monotonic_increasing else test_df.copy()
+        self._validate_features(work, context="SignalClassifier.evaluate_on_df", allow_nan=False)
+
+        preds_series = self.predict_series(work)
+        work["Signal"] = preds_series
+        bt = StrategyBacktester(slippage=slippage, execution=execution)
+        bt_metrics = bt.run_backtest(
+            work, signal_column="Signal", interval=interval, ticker=ticker
+        )
+
+        work["Forward_Return"] = work["Adj Close"].shift(-forward_periods) / work["Adj Close"] - 1.0
+        if self.labeling_mode == "triple_barrier":
+            work["Target"] = self.compute_triple_barrier_labels(
+                work,
+                forward_periods=forward_periods,
+                tp_atr_mult=self.tp_atr_mult,
+                sl_atr_mult=self.sl_atr_mult,
+            )
+            labeled = work.dropna(subset=["Forward_Return", "Target"])
+        else:
+            labeled = work.dropna(subset=["Forward_Return"])
+            if not labeled.empty:
+                quantiles = self.metadata.get("quantiles") or self.compute_quantiles(
+                    labeled["Forward_Return"]
+                )
+                q15, q40, q60, q85 = (
+                    quantiles["q15"],
+                    quantiles["q40"],
+                    quantiles["q60"],
+                    quantiles["q85"],
+                )
+
+                def _bin(ret: float) -> int:
+                    if ret <= q15:
+                        return 0
+                    if ret <= q40:
+                        return 1
+                    if ret <= q60:
+                        return 2
+                    if ret <= q85:
+                        return 3
+                    return 4
+
+                labeled = labeled.copy()
+                labeled["Target"] = labeled["Forward_Return"].apply(_bin).astype(int)
+
+        oos_acc = 0.0
+        oos_bal_acc = 0.0
+        hit_rate: Optional[float] = None
+        if not labeled.empty:
+            y_true = labeled["Target"].astype(int).to_numpy()
+            y_pred = labeled["Signal"].astype(int).to_numpy()
+            oos_acc = round(float(accuracy_score(y_true, y_pred)), 4)
+            oos_bal_acc = round(float(balanced_accuracy_score(y_true, y_pred)), 4)
+            active = y_pred != 2
+            if np.any(active):
+                rets = labeled["Forward_Return"].to_numpy(dtype=np.float64)
+                hits = (np.isin(y_pred[active], [3, 4]) & (rets[active] > 0.0)) | (
+                    np.isin(y_pred[active], [0, 1]) & (rets[active] < 0.0)
+                )
+                hit_rate = round(float(np.mean(hits)) * 100.0, 2)
+
+        return {
+            "n_eval": int(len(work)),
+            "n_labeled": int(len(labeled)),
+            "oos_accuracy": oos_acc,
+            "oos_balanced_accuracy": oos_bal_acc,
+            "directional_hit_rate_pct": hit_rate,
+            **bt_metrics,
         }
 
 

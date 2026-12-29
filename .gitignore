@@ -35,8 +35,13 @@ htmlcov/
 # Data and model artifacts
 data/raw/*
 !data/raw/.gitkeep
+data/ohlcv_cache/
+data/*.db
+data/*.db-wal
+data/*.db-shm
 data/sample_charts/*
 !data/sample_charts/.gitkeep
 models/*.pth
 models/*.pkl
 models/*.sha256
+models/*.backup

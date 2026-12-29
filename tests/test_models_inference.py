@@ -663,7 +663,7 @@ def test_signal_classifier_random_forest_uses_n_jobs_1(engineered_data, tmp_path
     import src.models.signal_classifier as sc_mod
 
     monkeypatch.setattr(sc_mod, "XGBOOST_AVAILABLE", False)
-    clf = SignalClassifier(model_path=tmp_path / "rf.pkl")
+    clf = SignalClassifier(model_path=tmp_path / "rf.pkl", backend="random_forest")
     clf.train(engineered_data, save=False)
     assert isinstance(clf.model, RandomForestClassifier)
     assert clf.model.n_jobs == 1

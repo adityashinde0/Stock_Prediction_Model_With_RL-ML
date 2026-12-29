@@ -44,6 +44,21 @@ def test_gradio_ui_serves_light_editorial_theme_assets():
     assert {"image", "plot", "button", "accordion", "checkboxgroup"}.issubset(component_types)
     assert config_json["theme"] is not None
 
+    # Regression guard: progress bar must target the single dedicated host, never all 7 outputs.
+    progress_hosts = [
+        c for c in config_json["components"] if c.get("props", {}).get("elem_id") == "sv-progress-host"
+    ]
+    assert len(progress_hosts) == 1
+    host_id = progress_hosts[0]["id"]
+    submit_deps = [
+        d for d in config_json.get("dependencies", []) if d.get("show_progress_on") == [host_id]
+    ]
+    assert len(submit_deps) == 1
+
+    assert "#sv-progress-host" in app.CUSTOM_CSS
+    assert "@media (max-width: 960px)" in app.CUSTOM_CSS
+    assert "@media (max-width: 640px)" in app.CUSTOM_CSS
+
 
 @pytest.mark.skipif(not _HAS_PLAYWRIGHT, reason="Playwright is not installed in this environment.")
 def test_playwright_headless_smoke_optional():  # pragma: no cover
