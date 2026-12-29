@@ -97,7 +97,11 @@ class TechnicalIndicatorEngine:
                 if index.tz is None
                 else index.tz_convert("UTC")
             )
-            cutoff_secs = (idx_utc - epoch_utc).total_seconds().to_numpy(dtype=np.float64)
+            cutoff_secs = (
+                (idx_utc - epoch_utc)
+                .total_seconds()
+                .to_numpy(dtype=np.float64, copy=True)
+            )
         else:
             cutoff_hms = get_exchange_close_cutoff_utc(ticker)
             hh, mm, ss = (int(part) for part in cutoff_hms.split(":"))
@@ -105,7 +109,9 @@ class TechnicalIndicatorEngine:
             naive_dates = index.tz_localize(None) if index.tz is not None else index
             midnight_utc = naive_dates.normalize().tz_localize("UTC")
             cutoff_secs = (
-                (midnight_utc - epoch_utc).total_seconds().to_numpy(dtype=np.float64)
+                (midnight_utc - epoch_utc)
+                .total_seconds()
+                .to_numpy(dtype=np.float64, copy=True)
                 + offset_sec
             )
 
