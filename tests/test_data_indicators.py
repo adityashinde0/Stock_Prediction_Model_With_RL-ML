@@ -134,3 +134,35 @@ def test_indicator_generates_all_28_engineered_columns(mock_ohlcv_dataframe):
     for col in engineered:
         assert col in processed.columns, f"Missing engineered column: {col}"
     assert processed[sorted(engineered)].isna().sum().sum() == 0
+
+
+def test_news_alignment_works_with_microsecond_datetimes(mock_ohlcv_dataframe):
+    """Simulates pandas 3.0 datetime64[us, UTC] resolution so epoch math never breaks."""
+    import numpy as np
+
+    raw = mock_ohlcv_dataframe.copy()
+    last_day = raw.index[-1]
+    pub_ts = pd.Timestamp(last_day).tz_localize("UTC") + pd.Timedelta(hours=12)
+    news_df = pd.DataFrame(
+        {
+            "published_at": pd.Series([pub_ts]).astype("datetime64[us, UTC]"),
+            "sentiment_score": [0.75],
+        }
+    )
+    us_index = raw.index.astype("datetime64[us]")
+    sent, cov = TechnicalIndicatorEngine._align_causal_news_features(
+        us_index, interval="1d", ticker="AAPL", news_df=news_df
+    )
+    assert cov[-1] > 0.0
+    assert np.isclose(sent[-1], 0.75, atol=1e-6)
+
+    # Intraday path + live_as_of override with [us, UTC] index
+    sent_i, cov_i = TechnicalIndicatorEngine._align_causal_news_features(
+        us_index,
+        interval="1h",
+        ticker="AAPL",
+        news_df=news_df,
+        live_as_of=pub_ts + pd.Timedelta(minutes=30),
+    )
+    assert cov_i[-1] > 0.0
+    assert np.isclose(sent_i[-1], 0.75, atol=1e-6)

@@ -78,8 +78,14 @@ class TechnicalIndicatorEngine:
         if news_work.empty:
             return sent_out, cov_out
 
+        epoch_utc = pd.Timestamp("1970-01-01", tz="UTC")
+
         news_work = news_work.sort_values("published_at", ascending=True)
-        pub_sec = news_work["published_at"].astype("int64").to_numpy() / 1e9
+        pub_sec = (
+            (news_work["published_at"] - epoch_utc)
+            .dt.total_seconds()
+            .to_numpy(dtype=np.float64)
+        )
         scores = np.clip(news_work["sentiment_score"].to_numpy(dtype=float), -1.0, 1.0)
 
         clean_interval = str(interval).strip().lower()
@@ -91,19 +97,22 @@ class TechnicalIndicatorEngine:
                 if index.tz is None
                 else index.tz_convert("UTC")
             )
-            cutoff_secs = idx_utc.astype("int64").to_numpy() / 1e9
+            cutoff_secs = (idx_utc - epoch_utc).total_seconds().to_numpy(dtype=np.float64)
         else:
             cutoff_hms = get_exchange_close_cutoff_utc(ticker)
             hh, mm, ss = (int(part) for part in cutoff_hms.split(":"))
             offset_sec = hh * 3600.0 + mm * 60.0 + ss
             naive_dates = index.tz_localize(None) if index.tz is not None else index
             midnight_utc = naive_dates.normalize().tz_localize("UTC")
-            cutoff_secs = (midnight_utc.astype("int64").to_numpy() / 1e9) + offset_sec
+            cutoff_secs = (
+                (midnight_utc - epoch_utc).total_seconds().to_numpy(dtype=np.float64)
+                + offset_sec
+            )
 
         if live_as_of is not None:
             live_ts = pd.to_datetime(live_as_of, utc=True, errors="coerce")
             if pd.notna(live_ts):
-                cutoff_secs[-1] = float(live_ts.value) / 1e9
+                cutoff_secs[-1] = float(live_ts.timestamp())
 
         window_sec = 7.0 * 86400.0
         for i in range(n_bars):
